@@ -18,8 +18,11 @@ def find_corners_subpix(gray: np.ndarray, pattern_size: Tuple[int, int]) -> Tupl
             gray, pattern_size, cv2.CALIB_CB_ADAPTIVE_THRESH | cv2.CALIB_CB_NORMALIZE_IMAGE
         )
     if found and corners is not None:
+        # Sesuaikan jendela cornerSubPix agar tidak lebih besar dari ukuran kotak papan catur di gambar.
+        step = float(np.linalg.norm(corners[1, 0] - corners[0, 0]))
+        win = max(3, min(7, int(step * 0.35)))
         criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 40, 1e-3)
-        corners = cv2.cornerSubPix(gray, corners, (7, 7), (-1, -1), criteria)
+        corners = cv2.cornerSubPix(gray, corners, (win, win), (-1, -1), criteria)
     return found, corners
 
 
@@ -74,7 +77,14 @@ def calibrate_from_folders(
         )
 
     print(f"[INFO] Pasangan papan catur valid: {len(obj_points)}/{len(left_files)}")
-    calib_flags = cv2.CALIB_FIX_K3
+    # Batasi model distorsi ke k1 saja agar kalibrasi webcam nyata tidak overfit ketika papan catur agak jauh.
+    calib_flags = (
+        cv2.CALIB_FIX_ASPECT_RATIO
+        | cv2.CALIB_ZERO_TANGENT_DIST
+        | cv2.CALIB_FIX_K2
+        | cv2.CALIB_FIX_K3
+        | cv2.CALIB_FIX_PRINCIPAL_POINT
+    )
     rms_l, K1, D1, _, _ = cv2.calibrateCamera(obj_points, img_points_l, image_size, None, None, flags=calib_flags)
     rms_r, K2, D2, _, _ = cv2.calibrateCamera(obj_points, img_points_r, image_size, None, None, flags=calib_flags)
 
@@ -93,7 +103,7 @@ def calibrate_from_folders(
     )
 
     R1, R2, P1, P2, Q, _, _ = cv2.stereoRectify(
-        K1, D1, K2, D2, image_size, R, T, flags=cv2.CALIB_ZERO_DISPARITY, alpha=0.0
+        K1, D1, K2, D2, image_size, R, T, flags=cv2.CALIB_ZERO_DISPARITY, alpha=0.4
     )
 
     calib = save_stereo_calibration(
