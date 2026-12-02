@@ -234,6 +234,9 @@ def run_interactive_capture(args: argparse.Namespace) -> None:
     auto_capture = False
     last_auto_time = 0.0
     fps_meter = FPSMeter()
+    frame_tick = 0
+    ok_l, ok_r = False, False
+    c_l, c_r = None, None
 
     print("Kontrol Kalibrasi Live: [SPASI] Ambil Foto | [A] Toggle Auto-Capture 2s | [C] Kalibrasi Sekarang | [Q] Keluar")
     try:
@@ -242,11 +245,17 @@ def run_interactive_capture(args: argparse.Namespace) -> None:
             if not ok:
                 break
             fps_val, _ = fps_meter.tick_frame()
+            frame_tick += 1
 
-            gray_l = cv2.cvtColor(frame_l, cv2.COLOR_BGR2GRAY)
-            gray_r = cv2.cvtColor(frame_r, cv2.COLOR_BGR2GRAY)
-            ok_l, c_l = find_corners_subpix(gray_l, pattern_size, fast_live=True)
-            ok_r, c_r = find_corners_subpix(gray_r, pattern_size, fast_live=True)
+            # Deteksi papan catur tiap 3 frame dan lewati kamera kanan bila kamera kiri belum mendeteksi.
+            if frame_tick % 3 == 0 or (ok_l and ok_r):
+                gray_l = cv2.cvtColor(frame_l, cv2.COLOR_BGR2GRAY)
+                ok_l, c_l = find_corners_subpix(gray_l, pattern_size, fast_live=True)
+                if ok_l:
+                    gray_r = cv2.cvtColor(frame_r, cv2.COLOR_BGR2GRAY)
+                    ok_r, c_r = find_corners_subpix(gray_r, pattern_size, fast_live=True)
+                else:
+                    ok_r, c_r = False, None
 
             vis_l = frame_l.copy()
             vis_r = frame_r.copy()
