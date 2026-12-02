@@ -207,10 +207,10 @@ def main() -> None:
             elif key == ord("g"):
                 new_m = engine.toggle_matcher()
                 print(f"[MATCHER] Beralih ke algoritma {new_m}")
-            elif key == ord("s"):
+            elif key in (ord("s"), ord("c")):
                 args.snapshot_out.parent.mkdir(parents=True, exist_ok=True)
                 cv2.imwrite(str(args.snapshot_out), combined)
-                print(f"[SNAPSHOT] Disimpan ke {args.snapshot_out}")
+                print(f"[CAPTURE] Hasil stereo disimpan ke {args.snapshot_out}")
     finally:
         stream.release()
         if not args.headless:

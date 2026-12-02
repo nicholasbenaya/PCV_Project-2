@@ -164,6 +164,15 @@ def main() -> None:
     records: List[Dict[str, Any]] = []
     args.out_dir.mkdir(parents=True, exist_ok=True)
     snapshot_path = args.out_dir / "3_stereo_vs_single_frame.png"
+    # Pada mode live, perekaman data analisis hanya aktif saat pengguna menekan [C] setelah kotak ROI siap.
+    recording_analysis = args.headless or args.mode != "live"
+
+    if not args.headless:
+        print(
+            "Kontrol Komparasi:\n"
+            "  [O] Pilih kotak Objek   [M] Pilih kotak Mahasiswa   [B] Rekam BG\n"
+            "  [C] Mulai/Stop Rekam Analisis (CSV + Grafik + Snapshot)   [R] Reset ROI   [Q] Keluar"
+        )
 
     frame_idx = 0
     try:
@@ -216,7 +225,8 @@ def main() -> None:
             if st_obj is not None:
                 draw_entity_measurement(vis_st, st_obj, (75, 240, 95), is_stereo=True)
             draw_pair_distance(vis_st, st_person, st_obj, st_pair_dist)
-            draw_top_bar(vis_st, "STEREO KAMERA", st_fps_val, st_ms_val, f"B={calib.baseline_cm:.1f}cm")
+            rec_tag = f"REC({len(records)})" if recording_analysis else "STANDBY [C]:Rekam"
+            draw_top_bar(vis_st, "STEREO KAMERA", st_fps_val, st_ms_val, f"B={calib.baseline_cm:.1f}cm | {rec_tag}")
 
             vis_mo = undist_l.copy()
             if mo_person is not None:
@@ -224,7 +234,13 @@ def main() -> None:
             if mo_obj is not None:
                 draw_entity_measurement(vis_mo, mo_obj, (65, 160, 255), is_stereo=False)
             draw_pair_distance(vis_mo, mo_person, mo_obj, mo_pair_dist)
-            draw_top_bar(vis_mo, "SINGLE KAMERA", mo_fps_val, mo_ms_val, f"W_ref={mono_engine.ref_object_width_cm:.1f}cm")
+            draw_top_bar(
+                vis_mo,
+                "SINGLE KAMERA",
+                mo_fps_val,
+                mo_ms_val,
+                f"W_ref={mono_engine.ref_object_width_cm:.1f}cm | [O/M]ROI [C]Rekam",
+            )
 
             gt_info = gt_frames_map.get(frame_idx % max(len(gt_frames_map), 1)) if gt_frames_map else None
             gt_z = gt_info["z_obj_cm"] if gt_info else args.gt_dist_cm
@@ -232,7 +248,7 @@ def main() -> None:
 
             if st_obj is not None and mo_obj is not None:
                 row: Dict[str, Any] = {
-                    "frame": frame_idx,
+                    "frame": len(records),
                     "stereo_z_obj_cm": round(st_obj.distance_z_cm, 3),
                     "single_z_obj_cm": round(mo_obj.distance_z_cm, 3),
                     "stereo_w_obj_cm": round(st_obj.width_cm, 3),
@@ -266,10 +282,11 @@ def main() -> None:
                     row["gt_h_obj_cm"] = round(gt_h, 3)
                     row["stereo_abs_err_h_cm"] = round(abs(st_obj.height_cm - gt_h), 3)
                     row["single_abs_err_h_cm"] = round(abs(mo_obj.height_cm - gt_h), 3)
-                records.append(row)
+                if recording_analysis:
+                    records.append(row)
 
             board = np.hstack([vis_st, vis_mo])
-            if frame_idx == min(68, args.max_frames - 1):
+            if args.headless and frame_idx == min(68, args.max_frames - 1):
                 cv2.imwrite(str(snapshot_path), board)
 
             frame_idx += 1
@@ -297,6 +314,15 @@ def main() -> None:
                 if roi[2] > 10 and roi[3] > 10:
                     stereo_detector.set_manual_person_roi(rect_l, roi)
                     mono_detector.set_manual_person_roi(undist_l, roi)
+            elif key == ord("c"):
+                recording_analysis = not recording_analysis
+                if recording_analysis:
+                    records.clear()
+                    cv2.imwrite(str(snapshot_path), board)
+                    print("[REC ANALISIS] Mulai merekam metrik bersih (tekan [C] lagi untuk berhenti & simpan).")
+                else:
+                    cv2.imwrite(str(snapshot_path), board)
+                    print(f"[STOP ANALISIS] Terkumpul {len(records)} frame bersih. Tekan [Q] untuk menulis CSV & grafik.")
             elif key == ord("r"):
                 stereo_detector.reset_manual_rois()
                 mono_detector.reset_manual_rois()
