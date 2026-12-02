@@ -1,0 +1,223 @@
+import argparse
+import time
+from pathlib import Path
+from typing import List, Tuple
+
+import cv2
+import numpy as np
+
+from core.calibration_io import load_stereo_calibration
+from core.camera_stream import FPSMeter, StereoVideoStream, parse_source
+from core.detector import ClassicalSceneDetector, HSV_OBJECT_PRESETS
+from core.hud_renderer import (
+    draw_entity_measurement,
+    draw_pair_distance,
+    draw_ruler_segment,
+    draw_top_bar,
+)
+from core.stereo_depth import StereoDepthEngine
+
+
+def resolve_inputs(args: argparse.Namespace) -> Tuple[str, str, Path | None]:
+    if args.mode == "synthetic":
+        syn_dir = Path("data/synthetic")
+        if not (syn_dir / "video_left.mp4").exists():
+            from tools.generate_synthetic_demo import generate_synthetic_dataset
+
+            generate_synthetic_dataset(syn_dir)
+        bg_path = syn_dir / "bg_left.png"
+        return str(syn_dir / "video_left.mp4"), str(syn_dir / "video_right.mp4"), bg_path
+    bg_candidate = Path(args.bg_left) if args.bg_left else None
+    return args.left, args.right, bg_candidate
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="1 & 2. Pengukuran Jarak/Tinggi/Lebar Objek & Mahasiswa dengan Stereo Kamera + FPS."
+    )
+    parser.add_argument("--mode", choices=["live", "video", "synthetic"], default="live", help="Mode sumber input")
+    parser.add_argument("--left", default="0", help="Indeks kamera atau path video kiri")
+    parser.add_argument("--right", default="1", help="Indeks kamera atau path video kanan")
+    parser.add_argument("--sbs", default=None, help="Indeks/file video stereo side-by-side tunggal")
+    parser.add_argument("--bg-left", default=None, help="Path foto background kosong kamera kiri (opsional)")
+    parser.add_argument("--calib", type=Path, default=Path("data/stereo_params.npz"), help="File parameter kalibrasi")
+    parser.add_argument("--color", choices=list(HSV_OBJECT_PRESETS.keys()), default="hijau", help="Preset warna objek")
+    parser.add_argument("--matcher", choices=["sgbm", "bm"], default="sgbm", help="Algoritma stereo matching")
+    parser.add_argument("--headless", action="store_true", help="Jalankan tanpa GUI dan simpan hasil ke folder results/")
+    parser.add_argument("--max-frames", type=int, default=90, help="Batas frame pada mode headless")
+    parser.add_argument(
+        "--snapshot-out",
+        type=Path,
+        default=Path("results/1_stereo_measurement_demo.png"),
+        help="Lokasi tangkapan layar hasil pengukuran stereo",
+    )
+    args = parser.parse_args()
+
+    calib = load_stereo_calibration(args.calib)
+    left_in, right_in, bg_left_path = resolve_inputs(args)
+    sbs_src = parse_source(args.sbs) if args.sbs is not None else None
+
+    stream = StereoVideoStream(
+        left_src=parse_source(left_in),
+        right_src=parse_source(right_in),
+        sbs_src=sbs_src,
+        width=calib.image_size[0],
+        height=calib.image_size[1],
+        loop_video=not args.headless,
+    )
+    if not stream.is_opened():
+        raise RuntimeError("Stream stereo gagal dibuka. Cek argumen --left dan --right.")
+
+    engine = StereoDepthEngine(calib, matcher_type=args.matcher)
+    detector = ClassicalSceneDetector(color_preset=args.color)
+    fps_meter = FPSMeter()
+
+    if bg_left_path is not None and bg_left_path.exists():
+        bg_raw = cv2.imread(str(bg_left_path))
+        if bg_raw is not None:
+            bg_rect = cv2.remap(bg_raw, calib.map1x, calib.map1y, cv2.INTER_LINEAR)
+            detector.set_background(bg_rect)
+
+    ruler_pts: List[Tuple[int, int]] = []
+    pick_hsv_next_click = False
+    latest_rect_left: np.ndarray | None = None
+
+    def on_mouse(event: int, x: int, y: int, _flags: int, _param: object) -> None:
+        nonlocal pick_hsv_next_click, ruler_pts
+        if event != cv2.EVENT_LBUTTONDOWN or latest_rect_left is None:
+            return
+        if x >= calib.image_size[0]:
+            return
+        if pick_hsv_next_click:
+            lo, hi = detector.pick_object_hsv_at(latest_rect_left, x, y)
+            pick_hsv_next_click = False
+            print(f"[HSV PICKER] Rentang warna objek diperbarui ke: {lo} s/d {hi}")
+            return
+        if len(ruler_pts) >= 2:
+            ruler_pts = [(x, y)]
+        else:
+            ruler_pts.append((x, y))
+
+    win_name = "1 & 2. Pengukuran Stereo Kamera + FPS (Kiri: Metrik 3D | Kanan: Disparity Map)"
+    if not args.headless:
+        cv2.namedWindow(win_name)
+        cv2.setMouseCallback(win_name, on_mouse)
+        print(
+            "Kontrol Interaktif:\n"
+            "  [B] Rekam background kosong   [K] Klik objek untuk kalibrasi warna HSV\n"
+            "  [O] Pilih kotak ROI Objek     [M] Pilih kotak ROI Mahasiswa\n"
+            "  [R] Reset ROI & mistar 3D     [G] Ganti SGBM / BM (bandingkan FPS)\n"
+            "  [S] Simpan screenshot         [Klik Kiri 2x] Mistar ukur 3D bebas   [Q] Keluar"
+        )
+
+    frame_count = 0
+    saved_snapshot = False
+    try:
+        while True:
+            t0 = time.perf_counter()
+            ok, raw_l, raw_r = stream.read()
+            if not ok or raw_l is None or raw_r is None:
+                break
+
+            rect_l, rect_r = engine.rectify_pair(raw_l, raw_r)
+            latest_rect_left = rect_l
+            disp_px = engine.compute_disparity(rect_l, rect_r)
+            gray_l = cv2.cvtColor(rect_l, cv2.COLOR_BGR2GRAY)
+            gray_r = cv2.cvtColor(rect_r, cv2.COLOR_BGR2GRAY)
+
+            person_ent, obj_ent, debug_mask = detector.detect(rect_l)
+            person_meas = (
+                engine.measure_entity(person_ent, disp_px, gray_l, gray_r)
+                if person_ent is not None
+                else None
+            )
+            obj_meas = (
+                engine.measure_entity(obj_ent, disp_px, gray_l, gray_r)
+                if obj_ent is not None
+                else None
+            )
+
+            pair_dist_cm = None
+            if person_meas is not None and obj_meas is not None:
+                pair_dist_cm = engine.euclidean_distance_cm(person_meas, obj_meas)
+
+            elapsed = time.perf_counter() - t0
+            fps_val, ms_val = fps_meter.update_from_duration(elapsed)
+
+            vis_left = rect_l.copy()
+            if person_meas is not None:
+                draw_entity_measurement(vis_left, person_meas, (255, 175, 45), is_stereo=True)
+            if obj_meas is not None:
+                draw_entity_measurement(vis_left, obj_meas, (75, 240, 95), is_stereo=True)
+            draw_pair_distance(vis_left, person_meas, obj_meas, pair_dist_cm)
+
+            if ruler_pts:
+                pts_3d = [engine.point_to_3d(px, py, disp_px) for (px, py) in ruler_pts]
+                draw_ruler_segment(vis_left, ruler_pts, pts_3d)
+
+            disp_vis = engine.colorize_disparity(disp_px)
+            # Tampilkan PiP mask segmentasi klasik di sudut kanan bawah peta disparitas.
+            pip_w, pip_h = 160, 120
+            pip = cv2.resize(debug_mask, (pip_w, pip_h))
+            cv2.rectangle(pip, (0, 0), (pip_w - 1, pip_h - 1), (180, 180, 180), 1)
+            cv2.putText(pip, "Mask Mhs/Obj", (8, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (240, 240, 240), 1)
+            disp_vis[-pip_h - 10 : -10, -pip_w - 10 : -10] = pip
+
+            combined = np.hstack([vis_left, disp_vis])
+            info = (
+                f"Stereo {engine.matcher_type.upper()} | f={calib.focal_px:.0f}px | "
+                f"Baseline={calib.baseline_cm:.2f}cm | [B]BG [K]HSV [O/M]ROI [G]Matcher"
+            )
+            draw_top_bar(combined, "STEREO VISION 3D MEASUREMENT", fps_val, ms_val, info)
+
+            frame_count += 1
+            if args.headless:
+                if frame_count == min(35, args.max_frames) or (not saved_snapshot and frame_count >= args.max_frames):
+                    args.snapshot_out.parent.mkdir(parents=True, exist_ok=True)
+                    cv2.imwrite(str(args.snapshot_out), combined)
+                    saved_snapshot = True
+                if frame_count >= args.max_frames:
+                    break
+                continue
+
+            cv2.imshow(win_name, combined)
+            key = cv2.waitKey(1) & 0xFF
+            if key in (ord("q"), 27):
+                break
+            if key == ord("b"):
+                detector.set_background(rect_l)
+                print("[OK] Frame referensi background stereo diperbarui.")
+            elif key == ord("k"):
+                pick_hsv_next_click = True
+                print("[INFO] Klik kiri pada objek di panel kiri untuk mengambil sampel warna HSV.")
+            elif key == ord("o"):
+                roi = cv2.selectROI("Pilih Kotak Objek (ENTER untuk konfirmasi)", rect_l, fromCenter=False)
+                cv2.destroyWindow("Pilih Kotak Objek (ENTER untuk konfirmasi)")
+                if roi[2] > 10 and roi[3] > 10:
+                    detector.set_manual_object_roi(rect_l, roi)
+            elif key == ord("m"):
+                roi = cv2.selectROI("Pilih Kotak Mahasiswa (ENTER untuk konfirmasi)", rect_l, fromCenter=False)
+                cv2.destroyWindow("Pilih Kotak Mahasiswa (ENTER untuk konfirmasi)")
+                if roi[2] > 10 and roi[3] > 10:
+                    detector.set_manual_person_roi(rect_l, roi)
+            elif key == ord("r"):
+                detector.reset_manual_rois()
+                ruler_pts.clear()
+                print("[RESET] Pelacak ROI manual dan mistar 3D direset.")
+            elif key == ord("g"):
+                new_m = engine.toggle_matcher()
+                print(f"[MATCHER] Beralih ke algoritma {new_m}")
+            elif key == ord("s"):
+                args.snapshot_out.parent.mkdir(parents=True, exist_ok=True)
+                cv2.imwrite(str(args.snapshot_out), combined)
+                print(f"[SNAPSHOT] Disimpan ke {args.snapshot_out}")
+    finally:
+        stream.release()
+        if not args.headless:
+            cv2.destroyAllWindows()
+
+    print(f"[SELESAI] Rata-rata FPS Stereo ({engine.matcher_type.upper()}): {fps_meter.mean_fps:.1f} FPS")
+
+
+if __name__ == "__main__":
+    main()
