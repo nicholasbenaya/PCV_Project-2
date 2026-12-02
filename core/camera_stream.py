@@ -15,14 +15,15 @@ def parse_source(src: str) -> Union[int, str]:
 
 def open_capture(source: Union[int, str], width: int = 640, height: int = 480) -> cv2.VideoCapture:
     if isinstance(source, int) and platform.system() == "Windows":
-        # DirectShow opens dual USB webcams faster on Windows than MSMF and avoids index locking.
-        cap = cv2.VideoCapture(source, cv2.CAP_DSHOW)
+        # MSMF dengan MJPG memungkinkan dua webcam USB identik aktif bersamaan melalui satu USB-C hub.
+        cap = cv2.VideoCapture(source, cv2.CAP_MSMF)
         if not cap.isOpened():
-            cap = cv2.VideoCapture(source)
+            cap = cv2.VideoCapture(source, cv2.CAP_DSHOW)
     else:
         cap = cv2.VideoCapture(source)
 
     if isinstance(source, int) and cap.isOpened():
+        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
         cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
