@@ -17,11 +17,8 @@ def find_corners_subpix(
 ) -> Tuple[bool, np.ndarray]:
     flags = cv2.CALIB_CB_ADAPTIVE_THRESH | cv2.CALIB_CB_NORMALIZE_IMAGE | cv2.CALIB_CB_FAST_CHECK
     if fast_live:
-        # Deteksi pada skala 0.5x dengan FAST_CHECK agar preview kalibrasi tetap 20-30 FPS tanpa lag.
-        small = cv2.resize(gray, (0, 0), fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
-        found, corners = cv2.findChessboardCorners(small, pattern_size, flags)
-        if found and corners is not None:
-            corners = corners * 2.0
+        # Gunakan resolusi penuh dengan FAST_CHECK saja agar papan catur kecil tetap mudah terdeteksi tanpa lag.
+        found, corners = cv2.findChessboardCorners(gray, pattern_size, flags)
     else:
         found, corners = cv2.findChessboardCorners(gray, pattern_size, flags)
         if not found:
