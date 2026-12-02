@@ -108,7 +108,7 @@ def main() -> None:
                 "SINGLE CAMERA (MONOCULAR)",
                 fps_val,
                 ms_val,
-                f"Asumsi W_ref={mono.ref_object_width_cm:.1f}cm",
+                f"W_ref={mono.ref_object_width_cm:.1f}cm | [B]BG [O/M]ROI [+/-]W_ref [R]Reset",
             )
 
             frame_count += 1
@@ -126,6 +126,24 @@ def main() -> None:
                 break
             if key == ord("b"):
                 detector.set_background(undist)
+                print("[OK] Background referensi single kamera diperbarui.")
+            elif key == ord("o"):
+                roi = cv2.selectROI("Pilih Kotak Objek (ENTER untuk konfirmasi)", undist, fromCenter=False)
+                cv2.destroyWindow("Pilih Kotak Objek (ENTER untuk konfirmasi)")
+                if roi[2] > 10 and roi[3] > 10:
+                    detector.set_manual_object_roi(undist, roi)
+            elif key == ord("m"):
+                roi = cv2.selectROI("Pilih Kotak Mahasiswa (ENTER untuk konfirmasi)", undist, fromCenter=False)
+                cv2.destroyWindow("Pilih Kotak Mahasiswa (ENTER untuk konfirmasi)")
+                if roi[2] > 10 and roi[3] > 10:
+                    detector.set_manual_person_roi(undist, roi)
+            elif key == ord("r"):
+                detector.reset_manual_rois()
+                print("[RESET] Kotak ROI manual direset.")
+            elif key == ord("s"):
+                args.snapshot_out.parent.mkdir(parents=True, exist_ok=True)
+                cv2.imwrite(str(args.snapshot_out), vis)
+                print(f"[SNAPSHOT] Disimpan ke {args.snapshot_out}")
             elif key in (ord("+"), ord("=")):
                 mono.ref_object_width_cm += 1.0
             elif key == ord("-"):

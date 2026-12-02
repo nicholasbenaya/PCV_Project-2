@@ -285,6 +285,21 @@ def main() -> None:
             if key == ord("b"):
                 stereo_detector.set_background(rect_l)
                 mono_detector.set_background(undist_l)
+            elif key == ord("o"):
+                roi = cv2.selectROI("Pilih Kotak Objek (ENTER untuk konfirmasi)", rect_l, fromCenter=False)
+                cv2.destroyWindow("Pilih Kotak Objek (ENTER untuk konfirmasi)")
+                if roi[2] > 10 and roi[3] > 10:
+                    stereo_detector.set_manual_object_roi(rect_l, roi)
+                    mono_detector.set_manual_object_roi(undist_l, roi)
+            elif key == ord("m"):
+                roi = cv2.selectROI("Pilih Kotak Mahasiswa (ENTER untuk konfirmasi)", rect_l, fromCenter=False)
+                cv2.destroyWindow("Pilih Kotak Mahasiswa (ENTER untuk konfirmasi)")
+                if roi[2] > 10 and roi[3] > 10:
+                    stereo_detector.set_manual_person_roi(rect_l, roi)
+                    mono_detector.set_manual_person_roi(undist_l, roi)
+            elif key == ord("r"):
+                stereo_detector.reset_manual_rois()
+                mono_detector.reset_manual_rois()
             elif key == ord("s"):
                 cv2.imwrite(str(snapshot_path), board)
                 print(f"[SNAPSHOT] Disimpan ke {snapshot_path}")
