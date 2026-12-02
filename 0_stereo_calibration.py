@@ -10,13 +10,25 @@ from core.calibration_io import StereoCalibrationData, save_stereo_calibration
 from core.camera_stream import FPSMeter, StereoVideoStream, parse_source
 
 
-def find_corners_subpix(gray: np.ndarray, pattern_size: Tuple[int, int]) -> Tuple[bool, np.ndarray]:
+def find_corners_subpix(
+    gray: np.ndarray,
+    pattern_size: Tuple[int, int],
+    fast_live: bool = False,
+) -> Tuple[bool, np.ndarray]:
     flags = cv2.CALIB_CB_ADAPTIVE_THRESH | cv2.CALIB_CB_NORMALIZE_IMAGE | cv2.CALIB_CB_FAST_CHECK
-    found, corners = cv2.findChessboardCorners(gray, pattern_size, flags)
-    if not found:
-        found, corners = cv2.findChessboardCorners(
-            gray, pattern_size, cv2.CALIB_CB_ADAPTIVE_THRESH | cv2.CALIB_CB_NORMALIZE_IMAGE
-        )
+    if fast_live:
+        # Deteksi pada skala 0.5x dengan FAST_CHECK agar preview kalibrasi tetap 20-30 FPS tanpa lag.
+        small = cv2.resize(gray, (0, 0), fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
+        found, corners = cv2.findChessboardCorners(small, pattern_size, flags)
+        if found and corners is not None:
+            corners = corners * 2.0
+    else:
+        found, corners = cv2.findChessboardCorners(gray, pattern_size, flags)
+        if not found:
+            found, corners = cv2.findChessboardCorners(
+                gray, pattern_size, cv2.CALIB_CB_ADAPTIVE_THRESH | cv2.CALIB_CB_NORMALIZE_IMAGE
+            )
+
     if found and corners is not None:
         # Sesuaikan jendela cornerSubPix agar tidak lebih besar dari ukuran kotak papan catur di gambar.
         step = float(np.linalg.norm(corners[1, 0] - corners[0, 0]))
@@ -233,8 +245,8 @@ def run_interactive_capture(args: argparse.Namespace) -> None:
 
             gray_l = cv2.cvtColor(frame_l, cv2.COLOR_BGR2GRAY)
             gray_r = cv2.cvtColor(frame_r, cv2.COLOR_BGR2GRAY)
-            ok_l, c_l = find_corners_subpix(gray_l, pattern_size)
-            ok_r, c_r = find_corners_subpix(gray_r, pattern_size)
+            ok_l, c_l = find_corners_subpix(gray_l, pattern_size, fast_live=True)
+            ok_r, c_r = find_corners_subpix(gray_r, pattern_size, fast_live=True)
 
             vis_l = frame_l.copy()
             vis_r = frame_r.copy()
