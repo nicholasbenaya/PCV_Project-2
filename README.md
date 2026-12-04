@@ -151,6 +151,16 @@ python 3_compare_stereo_vs_single.py --mode synthetic
      ```
    - Program akan membandingkan `baseline_cm` hasil kalibrasi dengan `--expected-baseline-cm` dan memberi peringatan jika selisihnya lebih dari 8%.
 
+   **Kalibrasi v2 (`kalibrasi-v2`)**
+   - **Kalibrasi stereo gabungan**: Menggunakan `cv2.stereoCalibrateExtended` dengan `CALIB_SAME_FOCAL_LENGTH` agar panjang fokus kamera kiri-kanan konsisten sehingga arah baseline ($T_z$) dan pusat rektifikasi (`cx`) tetap stabil. Gunakan `--no-same-focal` jika memakai dua kamera dengan lensa berbeda.
+   - **Penolakan pasangan *outlier* otomatis**: Pasangan foto dengan error proyeksi ulang jauh di atas median otomatis dibuang hingga 3 iterasi (min. tersisa 8 pasang). Nonaktifkan dengan `--no-reject` bila diperlukan.
+   - **Gerbang ketenangan (*stillness gate*)**: Pada mode `live`, `[SPASI]` menunggu papan benar-benar diam selama 5 frame berurutan sebelum menyimpan, dan `[A]` hanya merekam pose baru yang sudah diam (`Dekatkan papan (50-90 cm)` muncul jika papan terlalu jauh).
+   - **Laporan kualitas**: Setelah kalibrasi, program menilai RMS stereo, rasio translasi $T_y$ / $T_z$, pergeseran pusat rektifikasi, dan kesesuaian baseline, lalu mencetak `KUALITAS KALIBRASI: BAGUS` atau `PERLU ULANG` beserta detailnya di `*_summary.json`.
+   - **Kalibrasi ulang foto yang sudah ada** di `data/raw_captures`:
+     ```bash
+     python 0_stereo_calibration.py --mode folder --cols 9 --rows 6 --square-cm 2.5
+     ```
+
 4. **Cara Kerja Deteksi Otomatis & Langkah 1 & 2: Pengukuran Video Stereo + FPS**
    - Jalankan program stereo:
      ```bash
