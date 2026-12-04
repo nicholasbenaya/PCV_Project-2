@@ -5,7 +5,7 @@ Implementasi sistem pengukuran jarak kedalaman ($Z$), dimensi fisik objek (tingg
 ## Cakupan Spesifikasi Tugas
 
 1. **0. Kalibrasi Stereo Kamera (Papan Catur)**: Ekstraksi sudut dalam sub-piksel (`findChessboardCorners` + `cornerSubPix`), kalibrasi intrinsik masing-masing lensa, kalibrasi ekstrinsik pasangan kamera (`stereoCalibrate`), serta rektifikasi epipolar (`stereoRectify`) hingga baris piksel kamera kiri dan kanan sejajar horizontal.
-2. **1. Menghitung Jarak, Tinggi, Panjang/Lebar Objek dengan Individu (Mahasiswa) dalam Video**: Segmentasi simultan siluet mahasiswa (fusi *background subtraction* BGR+Lab dan deteksi rona kulit YCrCb) serta objek (segmentasi HSV, kontur geometri, atau pelacak aliran optik Lucas-Kanade), dilanjutkan triangulasi koordinat 3D $(X, Y, Z)$ dalam satuan sentimeter (`cm`).
+2. **1. Menghitung Jarak, Tinggi, Panjang/Lebar Objek dengan Individu (Mahasiswa) dalam Video**: Segmentasi otomatis siluet mahasiswa dan objek berbasis fusi *background subtraction* median (BGR + Lab dengan kompensasi *gain* eksposur), validasi kedalaman disparitas stereo (*depth gating*), warna objek tersimpan HSV (`[K]` / `[X]`), pemisahan objek yang dipegang di depan badan, serta pelacak manual *Lucas-Kanade Optical Flow* (`[O]` / `[M]`), dilanjutkan triangulasi koordinat 3D $(X, Y, Z)$ dalam satuan sentimeter (`cm`).
 3. **2. Menampilkan FPS**: Perhitungan *Frames Per Second* terhaluskan EMA beserta waktu komputasi per *frame* (`ms`) secara langsung pada panel atas video.
 4. **3. Membandingkan dengan Single Kamera**: Evaluasi berdampingan antara metode *Stereo Vision* (berbasis disparitas dua kamera tanpa asumsi ukuran objek) dan *Single Camera* (berbasis *Triangle Similarity* dengan asumsi lebar referensi objek $W_{\text{ref}}$), baik dari sisi akurasi terhadap ukuran asli maupun kecepatan FPS.
 
@@ -20,7 +20,7 @@ PCV_Project-2/
 ├── core/
 │   ├── calibration_io.py                 # Penyimpanan & pemuatan matriks K1, D1, K2, D2, R, T, P1, P2, Q
 │   ├── camera_stream.py                  # Pembaca 2 webcam USB/IP, 2 file video, atau kamera side-by-side + FPSMeter
-│   ├── detector.py                       # Detektor klasik PCV (Mahasiswa + Objek: BGR/Lab diff, YCrCb, HSV, LK ROI)
+│   ├── detector.py                       # Detektor otomatis Mahasiswa + Objek (depth gating, kompensasi gain, HSV [K], LK ROI)
 │   ├── stereo_depth.py                   # Rektifikasi, StereoSGBM/StereoBM, pencocokan template epipolar, & proyeksi 3D
 │   ├── monocular_depth.py                # Estimasi jarak & ukuran Single Kamera berbasis Triangle Similarity
 │   └── hud_renderer.py                   # Overlay kotak ukur, garis jarak 3D Objek-Mahasiswa, mistar 3D, & badge FPS
@@ -74,7 +74,7 @@ Apabila ukuran objek sebenarnya berbeda dari $W_{\text{ref}}$, atau objek berput
 ## Hasil Pengujian dan Komparasi
 
 ### Tahap 0: Verifikasi Rektifikasi Epipolar Papan Catur
-Kalibrasi pada 18 pasang pose papan catur 3D ($9 \times 6$ sudut dalam, ukuran kotak $2.5\text{ cm}$) menghasilkan *RMS stereo reprojection error* sebesar `0.249 px` dan memulihkan panjang *baseline* `11.99 cm` (nilai asli `12.00 cm`).
+Kalibrasi papan catur ($9 \times 6$ sudut dalam) menghasilkan matriks intrinsik, ekstrinsik, dan rektifikasi epipolar. Nilai detail *RMS reprojection error*, *focal length* ter-rektifikasi, dan panjang *baseline* terukur dari kalibrasi aktif tersimpan di `data/stereo_params_summary.json`.
 
 ![Verifikasi Garis Epipolar](results/0_epipolar_rectification.png)
 
@@ -127,43 +127,67 @@ python 2_single_camera_measure.py --mode synthetic
 python 3_compare_stereo_vs_single.py --mode synthetic
 ```
 
-### Opsi B: Demo Menggunakan 2 Kamera Fisik (2 Webcam USB / Laptop + DroidCam HP)
+### Opsi B: Demo Menggunakan 2 Kamera Fisik (Default: `--left 1 --right 2`, Single: `--source 1`)
 
 1. **Persiapan Dudukan Stereo & Papan Catur**
-   - Cetak file `assets/chessboard_9x6.png` di kertas A4 dan tempel pada kardus/papan rata yang kaku. Ukur panjang sisi 1 kotak hitam menggunakan penggaris dalam satuan `cm` (misalnya `2.4 cm`).
-   - Pasang 2 webcam sejajar menghadap arah yang sama dengan jarak antar lensa sekitar `8 cm` hingga `15 cm`. Rekatkan pada papan/meja dengan selotip agar posisi kedua kamera tidak bergeser lagi setelah dikalibrasi.
+   - Cetak file `assets/chessboard_9x6.png` di kertas A4 dan tempel pada papan atau kardus rata yang kaku.
+   - Pasang 2 webcam sejajar menghadap arah yang sama (misal jarak antar lensa sekitar `10 cm`). Rekatkan agar posisi kedua kamera tidak bergeser lagi setelah kalibrasi.
+   - Secara *default*, skrip stereo memakai `--left 1 --right 2` dan skrip single kamera memakai `--source 1`.
 
 2. **Langkah 0: Jalankan Kalibrasi Stereo Papan Catur**
    ```bash
-   python 0_stereo_calibration.py --mode live --left 0 --right 1 --cols 9 --rows 6 --square-cm 2.4
+   python 0_stereo_calibration.py --mode live --left 1 --right 2 --cols 9 --rows 6 --square-cm 2.4 --expected-baseline-cm 10
    ```
    - Arahkan papan catur agar seluruh sudut terdeteksi di kedua kamera secara bersamaan (indikator berubah hijau `CHESSBOARD LOCKED`).
-   - Tekan `[SPASI]` (atau `[A]` untuk *auto-capture* tiap 2 detik) sambil memvariasikan jarak dan kemiringan papan hingga terkumpul 15 sampai 20 pasang foto.
-   - Tekan `[C]` untuk menghitung matriks kalibrasi dan menyimpan `data/stereo_params.npz`. Jendela garis epipolar hijau akan muncul untuk membuktikan kedua kamera sudah sejajar lurus. Tekan `[Q]` untuk menutup.
+   - Tekan `[SPASI]` (atau `[A]` untuk *auto-capture* tiap 2 detik) sambil memvariasikan jarak dan kemiringan papan hingga terkumpul 15 sampai 25 pasang foto.
+   - Tekan `[C]` untuk menghitung matriks kalibrasi dan menyimpan `data/stereo_params.npz` beserta `data/stereo_params_summary.json`. Tekan `[Q]` untuk menutup.
 
-3. **Langkah 1 & 2: Demo Pengukuran Objek + Mahasiswa + FPS**
-   - Untuk *live* langsung dari 2 kamera:
+3. **Perbaiki Skala (Baseline)**
+   Semua pengukuran jarak dan ukuran (`cm`) berbanding lurus dengan ukuran kotak papan catur (`--square-cm`). Jika hasil jarak atau `baseline_cm` di `data/stereo_params_summary.json` tidak sesuai jarak fisik antar lensa (misalnya lensa aslinya terpisah `10 cm`, tetapi kalibrasi membaca `13.35 cm`), perbaiki skala tanpa perlu memotret ulang:
+   - Ukur bentang panjang **8 kotak sekaligus** pada papan catur dengan penggaris (dalam `cm`), lalu bagi `8` untuk memperoleh nilai `--square-cm` yang presisi.
+   - Hitung ulang parameter kalibrasi dari foto yang sudah tersimpan:
      ```bash
-     python 1_stereo_measure.py --mode live --left 0 --right 1
+     python 0_stereo_calibration.py --mode folder --capture-dir data/raw_captures --cols 9 --rows 6 --square-cm <HASIL_BAGI_8> --expected-baseline-cm 10
      ```
-   - Atau jika ingin merekam video demo terlebih dahulu sebagai cadangan aman:
+   - Program akan membandingkan `baseline_cm` hasil kalibrasi dengan `--expected-baseline-cm` dan memberi peringatan jika selisihnya lebih dari 8%.
+
+4. **Cara Kerja Deteksi Otomatis & Langkah 1 & 2: Pengukuran Video Stereo + FPS**
+   - Jalankan program stereo:
      ```bash
-     python tools/record_stereo_video.py --left 0 --right 1 --out-dir data/recorded
+     python 1_stereo_measure.py --mode live --left 1 --right 2
+     ```
+   - Pada awal mode *live*, program menghitung mundur **3 detik** lalu merekam **20 frame background median** beserta peta disparitas latar secara otomatis. Pastikan area kamera kosong selama hitung mundur, lalu masuk ke frame membawa objek setelah status perekaman selesai.
+   - Validasi kedalaman stereo membuang perubahan bayangan/cahaya lantai pada kedalaman latar, memulihkan pakaian gelap yang lebih dekat daripada latar, mengenali **Mahasiswa** (tinggi metrik $\ge 45\text{ cm}$), dan mendeteksi **Objek** dengan prioritas: ROI manual (`[O]`) > warna HSV tersimpan (`[K]`) > objek dipegang di depan badan ($\ge 15\text{ cm}$ lebih dekat) > komponen terpisah ($3\text{ s/d }120\text{ cm}$).
+   - Untuk memakai video rekaman sebagai cadangan:
+     ```bash
+     python tools/record_stereo_video.py --left 1 --right 2 --out-dir data/recorded
      python 1_stereo_measure.py --mode video --left data/recorded/video_left.mp4 --right data/recorded/video_right.mp4 --bg-left data/recorded/bg_left.png
      ```
-   - **Tombol Interaktif Saat Demo Berlangsung**:
-     - Tekan `[B]` sekali saat latar kosong sebelum mahasiswa masuk ke dalam kamera agar segmentasi siluet bersih.
-     - Masuk ke dalam frame sambil memegang atau berdiri di samping objek (kotak, buku, botol).
-     - Tekan `[K]` lalu klik kiri pada objek di layar untuk mengunci warna HSV objek apa pun di ruangan kelas.
-     - Bila objek tidak berwarna mencolok, tekan `[O]` untuk memilih kotak ROI objek dan `[M]` untuk memilih kotak ROI mahasiswa (dilacak otomatis dengan *Lucas-Kanade Optical Flow*).
-     - Klik kiri 2 titik sembarang pada layar kiri untuk menggunakan **Mistar Ukur 3D** manual.
-     - Tekan `[G]` untuk mengganti algoritma `StereoSGBM` dan `StereoBM` sambil mengamati perubahan nilai **FPS** di pojok kiri atas.
+   - **Kontrol `1_stereo_measure.py`**:
+     - `[B]`: Rekam ulang background (jeda 3 detik + 20 frame median).
+     - `[K]`: Klik kiri objek pada panel kiri untuk mengunci dan menyimpan warna HSV objek ke `data/object_color.json` (otomatis dipakai di program 1, 2, dan 3).
+     - `[X]`: Hapus warna objek tersimpan agar kembali ke deteksi kedalaman/komponen terpisah.
+     - `[O]` / `[M]`: Cadangan manual pilih kotak ROI **Objek** / **Mahasiswa** (dilacak *Lucas-Kanade Optical Flow*).
+     - `[R]`: Reset kotak ROI manual dan mistar 3D.
+     - `[G]`: Ganti algoritma `StereoSGBM` / `StereoBM` dan lihat perubahan **FPS**.
+     - `[S]` / `[C]`: Simpan *screenshot* ke `results/1_stereo_measurement_demo.png`.
+     - Klik kiri 2 titik bebas pada panel kiri untuk memakai **Mistar Ukur 3D** manual, dan `[Q]` untuk keluar.
 
-4. **Langkah 3: Demo Perbandingan dengan Single Kamera**
-   - Jalankan layar komparasi berdampingan beserta pengukuran meteran asli (misalnya jarak objek diukur meteran `120 cm` dan tinggi asli objek `28 cm`, sedangkan asumsi lebar objek di *single camera* diset `15 cm`):
-     ```bash
-     python 3_compare_stereo_vs_single.py --mode live --left 0 --right 1 --ref-width-cm 15.0 --gt-dist-cm 120.0 --gt-height-cm 28.0
-     ```
-   - Tunjukkan kepada dosen/asisten dua fenomena utama:
-     1. **FPS Single Kamera lebih tinggi** dibandingkan Stereo Kamera karena hanya memproses satu *stream* citra tanpa pencocokan disparitas.
-     2. Putar objek menyamping (*yaw*) atau ganti dengan objek lain tanpa mengubah `--ref-width-cm`: hasil ukur jarak dan tinggi pada **Single Kamera langsung meleset jauh**, sedangkan **Stereo Kamera tetap akurat** mendekati ukuran meteran asli.
+5. **Langkah 2 & 3 (Single Kamera Mandiri): `2_single_camera_measure.py`**
+   ```bash
+   python 2_single_camera_measure.py --mode live --source 1 --ref-width-cm 18.0 --ref-person-height-cm 170.0
+   ```
+   - Mengukur jarak dan ukuran menggunakan kamera kiri saja (*Triangle Similarity*). Sama-sama merekam background otomatis 3 detik di awal dan memakai warna `[K]` tersimpan.
+   - **Kontrol `2_single_camera_measure.py`**: `[B]` rekam ulang background, `[K]` simpan warna objek, `[X]` hapus warna objek, `[O]`/`[M]`/`[R]` ROI manual cadangan, `[+]`/`[-]` ubah asumsi `W_ref`, `[S]`/`[C]` simpan *screenshot*, `[Q]` keluar.
+
+6. **Langkah 3: Demo Perbandingan Stereo vs Single Kamera (`3_compare_stereo_vs_single.py`)**
+   ```bash
+   python 3_compare_stereo_vs_single.py --mode live --left 1 --right 2 --ref-width-cm 15.0 --gt-dist-cm 120.0 --gt-height-cm 28.0
+   ```
+   - Panel kanan (*Single Kamera*) memproyeksikan kotak deteksi yang sama dari panel *Stereo* menggunakan homografi agar yang dibandingkan murni metode pengukurannya, sementara detektor monokular tetap dijalankan untuk pengukuran FPS yang adil.
+   - **Kontrol `3_compare_stereo_vs_single.py`**:
+     - `[B]`: Rekam ulang background untuk kedua panel.
+     - `[K]` / `[X]`: Klik objek di panel stereo untuk menyimpan warna HSV (diterapkan ke kedua panel) / hapus warna tersimpan.
+     - `[O]` / `[M]` / `[R]`: Pilih/reset ROI manual cadangan (kotak manual dari panel stereo otomatis diproyeksikan ke panel single kamera).
+     - `[C]`: Mulai atau hentikan perekaman metrik analisis bersih (`REC(...)`), lalu tekan `[Q]` untuk menulis `results/comparison_metrics.csv` dan `results/3_comparison_chart.png`.
+     - `[S]`: Simpan *screenshot* ke `results/3_stereo_vs_single_frame.png`.

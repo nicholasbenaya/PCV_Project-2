@@ -14,8 +14,8 @@ from core.camera_stream import FPSMeter, StereoVideoStream, parse_source
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Perekam video stereo sinkron kiri-kanan untuk demo lapangan.")
-    parser.add_argument("--left", default="0", help="Indeks/URL kamera kiri (default: 0)")
-    parser.add_argument("--right", default="1", help="Indeks/URL kamera kanan (default: 1)")
+    parser.add_argument("--left", default="1", help="Indeks/URL kamera kiri (default: 1)")
+    parser.add_argument("--right", default="2", help="Indeks/URL kamera kanan (default: 2)")
     parser.add_argument("--sbs", default=None, help="Indeks kamera stereo side-by-side tunggal (opsional)")
     parser.add_argument("--width", type=int, default=640, help="Lebar frame per kamera")
     parser.add_argument("--height", type=int, default=480, help="Tinggi frame per kamera")

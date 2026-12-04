@@ -1,13 +1,15 @@
 import argparse
 import time
 from pathlib import Path
+from typing import Optional
 
 import cv2
+import numpy as np
 
 from core.calibration_io import load_stereo_calibration
 from core.camera_stream import FPSMeter, open_capture, parse_source
 from core.detector import ClassicalSceneDetector, HSV_OBJECT_PRESETS
-from core.hud_renderer import draw_entity_measurement, draw_pair_distance, draw_top_bar
+from core.hud_renderer import draw_entity_measurement, draw_label_box, draw_pair_distance, draw_top_bar
 from core.monocular_depth import MonocularDepthEstimator
 
 
@@ -16,7 +18,7 @@ def main() -> None:
         description="2 & 3. Pengukuran Jarak & Dimensi dengan Single Kamera (Monokular) + FPS."
     )
     parser.add_argument("--mode", choices=["live", "video", "synthetic"], default="live", help="Mode sumber video")
-    parser.add_argument("--source", default="0", help="Indeks kamera tunggal atau path file video")
+    parser.add_argument("--source", default="1", help="Indeks kamera tunggal atau path file video (default: 1)")
     parser.add_argument("--bg", default=None, help="Path foto background kosong kamera tunggal (opsional)")
     parser.add_argument("--calib", type=Path, default=Path("data/stereo_params.npz"), help="File intrinsik kamera")
     parser.add_argument(
@@ -31,7 +33,13 @@ def main() -> None:
         default=82.0,
         help="Asumsi tinggi siluet mahasiswa di frame (cm) untuk single kamera",
     )
-    parser.add_argument("--color", choices=list(HSV_OBJECT_PRESETS.keys()), default="hijau", help="Preset warna objek")
+    parser.add_argument(
+        "--color",
+        choices=list(HSV_OBJECT_PRESETS.keys()),
+        default=None,
+        help="Preset warna objek opsional (default: warna [K] tersimpan atau deteksi kontur)",
+    )
+    parser.add_argument("--bg-delay", type=float, default=3.0, help="Jeda hitung mundur sebelum rekam background (detik)")
     parser.add_argument("--headless", action="store_true", help="Jalankan tanpa GUI")
     parser.add_argument("--max-frames", type=int, default=90, help="Batas frame pada mode headless")
     parser.add_argument(
@@ -45,6 +53,10 @@ def main() -> None:
     calib = load_stereo_calibration(args.calib)
     if args.mode == "synthetic":
         syn_dir = Path("data/synthetic")
+        if not (syn_dir / "video_left.mp4").exists():
+            from tools.generate_synthetic_demo import generate_synthetic_dataset
+
+            generate_synthetic_dataset(syn_dir)
         src = str(syn_dir / "video_left.mp4")
         bg_path = syn_dir / "bg_left.png"
     else:
@@ -63,10 +75,43 @@ def main() -> None:
     detector = ClassicalSceneDetector(color_preset=args.color)
     fps_meter = FPSMeter()
 
+    bg_loaded = False
     if bg_path is not None and bg_path.exists():
         bg_raw = cv2.imread(str(bg_path))
         if bg_raw is not None:
             detector.set_background(mono.undistort(bg_raw))
+            bg_loaded = True
+
+    if not bg_loaded:
+        delay = args.bg_delay if args.mode == "live" else 0.0
+        detector.begin_background_capture(20, delay_sec=delay)
+        if args.mode == "video":
+            print("[INFO] Tanpa --bg: 20 frame awal video direkam sebagai background (pastikan frame awal kosong).")
+        elif args.mode == "live" and not args.headless:
+            print(f"[INFO] Kosongkan area kamera selama {delay:.1f} detik untuk merekam background otomatis.")
+
+    pick_hsv_next_click = False
+    latest_undist: Optional[np.ndarray] = None
+
+    def on_mouse(event: int, x: int, y: int, _flags: int, _param: object) -> None:
+        nonlocal pick_hsv_next_click
+        if event != cv2.EVENT_LBUTTONDOWN or latest_undist is None or not pick_hsv_next_click:
+            return
+        lo, hi = detector.pick_object_hsv_at(latest_undist, x, y)
+        pick_hsv_next_click = False
+        print(f"[HSV PICKER] Warna objek disimpan: {lo} s/d {hi}")
+
+    win_name = "2. Single Kamera (Triangle Similarity) + FPS"
+    if not args.headless:
+        cv2.namedWindow(win_name)
+        cv2.setMouseCallback(win_name, on_mouse)
+        print(
+            "Kontrol Interaktif:\n"
+            "  [B] Rekam ulang background    [K] Klik objek untuk simpan warna HSV\n"
+            "  [X] Hapus warna objek [K]     [O] Pilih kotak ROI Objek\n"
+            "  [M] Pilih kotak ROI Mahasiswa [R] Reset ROI\n"
+            "  [+]/[-] Ubah asumsi W_ref     [S]/[C] Simpan screenshot   [Q] Keluar"
+        )
 
     is_file = isinstance(parse_source(src), str)
     frame_count = 0
@@ -85,6 +130,7 @@ def main() -> None:
                 raw = cv2.resize(raw, calib.image_size)
 
             undist = mono.undistort(raw)
+            latest_undist = undist
             person_ent, obj_ent, _ = detector.detect(undist)
             person_meas = mono.measure_person(person_ent) if person_ent is not None else None
             obj_meas = mono.measure_object(obj_ent) if obj_ent is not None else None
@@ -103,12 +149,15 @@ def main() -> None:
                 draw_entity_measurement(vis, obj_meas, (70, 185, 255), is_stereo=False)
             draw_pair_distance(vis, person_meas, obj_meas, pair_dist)
 
+            if detector.bg_status:
+                draw_label_box(vis, [detector.bg_status], (16, 56), (0, 200, 255))
+
             draw_top_bar(
                 vis,
                 "SINGLE CAMERA (MONOCULAR)",
                 fps_val,
                 ms_val,
-                f"W_ref={mono.ref_object_width_cm:.1f}cm | [B]BG [O/M]ROI [+/-]W_ref [R]Reset",
+                f"W_ref={mono.ref_object_width_cm:.1f}cm | [B]BG [K]Warna [X]Hapus [O/M]ROI [+/-]W_ref",
             )
 
             frame_count += 1
@@ -120,13 +169,20 @@ def main() -> None:
                     break
                 continue
 
-            cv2.imshow("2. Single Kamera (Triangle Similarity) + FPS", vis)
+            cv2.imshow(win_name, vis)
             key = cv2.waitKey(1) & 0xFF
             if key in (ord("q"), 27):
                 break
             if key == ord("b"):
-                detector.set_background(undist)
-                print("[OK] Background referensi single kamera diperbarui.")
+                delay = args.bg_delay if args.mode == "live" else 0.0
+                detector.begin_background_capture(20, delay_sec=delay)
+                print("[INFO] Memulai perekaman ulang background single kamera.")
+            elif key == ord("k"):
+                pick_hsv_next_click = True
+                print("[INFO] Klik kiri pada objek di layar untuk menyimpan warna HSV.")
+            elif key == ord("x"):
+                detector.clear_object_color()
+                print("[OK] Warna objek tersimpan dihapus.")
             elif key == ord("o"):
                 roi = cv2.selectROI("Pilih Kotak Objek (ENTER untuk konfirmasi)", undist, fromCenter=False)
                 cv2.destroyWindow("Pilih Kotak Objek (ENTER untuk konfirmasi)")

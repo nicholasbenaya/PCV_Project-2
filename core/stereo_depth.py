@@ -31,9 +31,12 @@ class StereoDepthEngine:
         num_disparities: int = 128,
         block_size: int = 5,
         proc_scale: float = 0.5,
+        max_range_cm: float = 800.0,
     ) -> None:
         self.calib = calib
         self.proc_scale = float(np.clip(proc_scale, 0.25, 1.0))
+        self.max_range_cm = float(max_range_cm)
+        self.min_valid_disp = max(1.5, calib.focal_px * calib.baseline_cm / self.max_range_cm)
         self.num_disparities = max(32, (num_disparities // 16) * 16)
         scaled_disp = int(round(self.num_disparities * self.proc_scale))
         self._scaled_num_disp = max(16, (scaled_disp // 16) * 16)
@@ -56,13 +59,14 @@ class StereoDepthEngine:
                 minDisparity=0,
                 numDisparities=nd,
                 blockSize=b,
-                P1=8 * 3 * b * b,
-                P2=32 * 3 * b * b,
+                P1=8 * b * b,
+                P2=32 * b * b,
                 disp12MaxDiff=2,
-                uniquenessRatio=8,
-                speckleWindowSize=60,
+                uniquenessRatio=6,
+                speckleWindowSize=100,
                 speckleRange=2,
-                mode=cv2.STEREO_SGBM_MODE_SGBM,
+                preFilterCap=31,
+                mode=cv2.STEREO_SGBM_MODE_SGBM_3WAY,
             )
 
     def toggle_matcher(self) -> str:
@@ -85,12 +89,15 @@ class StereoDepthEngine:
         else:
             small_l, small_r = rect_left, rect_right
 
-        if self.matcher_type == "bm":
-            g_l = cv2.cvtColor(small_l, cv2.COLOR_BGR2GRAY)
-            g_r = cv2.cvtColor(small_r, cv2.COLOR_BGR2GRAY)
-            disp_raw = self.matcher.compute(g_l, g_r)
-        else:
-            disp_raw = self.matcher.compute(small_l, small_r)
+        g_l = cv2.cvtColor(small_l, cv2.COLOR_BGR2GRAY)
+        g_r = cv2.cvtColor(small_r, cv2.COLOR_BGR2GRAY)
+        mean_l, std_l = cv2.meanStdDev(g_l)
+        mean_r, std_r = cv2.meanStdDev(g_r)
+        # Samakan kecerahan kamera kanan ke kiri karena dua webcam melakukan auto-exposure terpisah.
+        gain = float(np.clip(float(std_l[0, 0]) / max(float(std_r[0, 0]), 1e-3), 0.7, 1.4))
+        offset = float(mean_l[0, 0]) - gain * float(mean_r[0, 0])
+        g_r = cv2.convertScaleAbs(g_r, alpha=gain, beta=offset)
+        disp_raw = self.matcher.compute(g_l, g_r)
 
         disp_small = disp_raw.astype(np.float32) / 16.0
         if self.proc_scale < 0.99:
@@ -172,12 +179,14 @@ class StereoDepthEngine:
             if np.count_nonzero(inner_mask) < 25:
                 inner_mask = entity.mask
             roi_d = disp_px[inner_mask > 0]
-            valid_disps = roi_d[(roi_d > 1.5) & (roi_d < self.num_disparities - 1)]
+            valid_disps = roi_d[(roi_d > self.min_valid_disp) & (roi_d < self.num_disparities - 1)]
         else:
             roi_d = disp_px[y : y + h, x : x + w]
-            valid_disps = roi_d[(roi_d > 1.5) & (roi_d < self.num_disparities - 1)]
+            valid_disps = roi_d[(roi_d > self.min_valid_disp) & (roi_d < self.num_disparities - 1)]
 
         tpl_disp = self._epipolar_template_disparity(rect_left_gray, rect_right_gray, entity.bbox)
+        if tpl_disp is not None and tpl_disp <= self.min_valid_disp:
+            tpl_disp = None
 
         d_final: Optional[float] = None
         depth_span_cm = 0.0
@@ -191,14 +200,14 @@ class StereoDepthEngine:
             else:
                 d_final = d_sgbm
 
-            if p20 > 1.5 and p80 > 1.5:
+            if p20 > self.min_valid_disp and p80 > self.min_valid_disp:
                 z_near = (f_px * B_cm) / float(p80)
                 z_far = (f_px * B_cm) / float(p20)
                 depth_span_cm = max(0.0, float(z_far - z_near))
         elif tpl_disp is not None:
             d_final = tpl_disp
 
-        if d_final is None or d_final <= 1.0:
+        if d_final is None or d_final < self.min_valid_disp:
             return None
 
         z_cm = (f_px * B_cm) / d_final
@@ -225,7 +234,7 @@ class StereoDepthEngine:
         x0, x1 = max(0, u - patch), min(W, u + patch + 1)
         y0, y1 = max(0, v - patch), min(H, v + patch + 1)
         sub = disp_px[y0:y1, x0:x1]
-        valid = sub[sub > 1.5]
+        valid = sub[sub > self.min_valid_disp]
         if valid.size == 0:
             return None
         d = float(np.median(valid))

@@ -3,7 +3,7 @@ import csv
 import json
 import time
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import cv2
 import matplotlib
@@ -13,10 +13,19 @@ import numpy as np
 
 from core.calibration_io import load_stereo_calibration
 from core.camera_stream import FPSMeter, StereoVideoStream, parse_source
-from core.detector import ClassicalSceneDetector, HSV_OBJECT_PRESETS
+from core.detector import ClassicalSceneDetector, HSV_OBJECT_PRESETS, warp_entity
 from core.hud_renderer import draw_entity_measurement, draw_label_box, draw_pair_distance, draw_top_bar
 from core.monocular_depth import MonocularDepthEstimator
 from core.stereo_depth import StereoDepthEngine
+
+
+def find_matching_bg_right(bg_left_path: Path) -> Optional[Path]:
+    if "left" not in bg_left_path.name:
+        return None
+    candidate = bg_left_path.with_name(bg_left_path.name.replace("left", "right"))
+    if candidate != bg_left_path and candidate.exists():
+        return candidate
+    return None
 
 
 def save_comparison_chart(records: List[Dict[str, Any]], chart_path: Path, has_gt: bool) -> None:
@@ -34,7 +43,6 @@ def save_comparison_chart(records: List[Dict[str, Any]], chart_path: Path, has_g
     fig, axes = plt.subplots(1, 3, figsize=(15.5, 4.6), dpi=140)
     fig.patch.set_facecolor("#f8f9fb")
 
-    # Panel 1: Estimasi Jarak Objek (Z)
     ax0 = axes[0]
     if has_gt:
         ax0.plot(frames, [r["gt_z_obj_cm"] for r in records], "k--", lw=2.0, label="Ground Truth (Meteran)")
@@ -46,10 +54,9 @@ def save_comparison_chart(records: List[Dict[str, Any]], chart_path: Path, has_g
     ax0.grid(True, alpha=0.3)
     ax0.legend(fontsize=8.5)
 
-    # Panel 2: Estimasi Tinggi Objek (H) saat objek bergerak & berotasi
     ax1 = axes[1]
     if has_gt:
-        ax1.plot(frames, [r["gt_h_obj_cm"] for r in records], "k--", lw=2.0, label="Tinggi Asli (32.0 cm)")
+        ax1.plot(frames, [r["gt_h_obj_cm"] for r in records], "k--", lw=2.0, label="Tinggi Asli")
     ax1.plot(frames, h_stereo, color="#1b9e5a", lw=2.2, label="Stereo Kamera")
     ax1.plot(frames, h_single, color="#d95f02", lw=2.0, label="Single Kamera")
     ax1.set_title("Stabilitas Pengukuran Tinggi Objek (H)", fontsize=10.5, fontweight="bold")
@@ -58,7 +65,6 @@ def save_comparison_chart(records: List[Dict[str, Any]], chart_path: Path, has_g
     ax1.grid(True, alpha=0.3)
     ax1.legend(fontsize=8.5)
 
-    # Panel 3: Perbandingan Kecepatan Komputasi (FPS)
     ax2 = axes[2]
     mean_st_fps = float(np.mean(fps_stereo[3:])) if len(fps_stereo) > 3 else float(np.mean(fps_stereo))
     mean_mo_fps = float(np.mean(fps_single[3:])) if len(fps_single) > 3 else float(np.mean(fps_single))
@@ -93,8 +99,8 @@ def main() -> None:
         description="3. Komparasi Langsung Stereo Kamera vs Single Kamera (Akurasi & FPS)."
     )
     parser.add_argument("--mode", choices=["live", "video", "synthetic"], default="synthetic", help="Sumber uji")
-    parser.add_argument("--left", default="0", help="Indeks kamera atau video kiri")
-    parser.add_argument("--right", default="1", help="Indeks kamera atau video kanan")
+    parser.add_argument("--left", default="1", help="Indeks kamera atau video kiri (default: 1)")
+    parser.add_argument("--right", default="2", help="Indeks kamera atau video kanan (default: 2)")
     parser.add_argument("--sbs", default=None, help="Indeks/video side-by-side")
     parser.add_argument("--bg-left", default=None, help="Foto background kosong kamera kiri")
     parser.add_argument("--calib", type=Path, default=Path("data/stereo_params.npz"), help="File parameter kalibrasi")
@@ -106,8 +112,15 @@ def main() -> None:
     )
     parser.add_argument("--gt-dist-cm", type=float, default=None, help="Jarak meteran asli objek (opsional)")
     parser.add_argument("--gt-height-cm", type=float, default=None, help="Tinggi meteran asli objek (opsional)")
-    parser.add_argument("--color", choices=list(HSV_OBJECT_PRESETS.keys()), default="hijau", help="Preset warna objek")
+    parser.add_argument(
+        "--color",
+        choices=list(HSV_OBJECT_PRESETS.keys()),
+        default=None,
+        help="Preset warna objek opsional (default: warna [K] tersimpan atau deteksi otomatis)",
+    )
     parser.add_argument("--matcher", choices=["sgbm", "bm"], default="sgbm", help="Algoritma disparitas stereo")
+    parser.add_argument("--max-range-cm", type=float, default=800.0, help="Batas jarak maksimum valid (cm)")
+    parser.add_argument("--bg-delay", type=float, default=3.0, help="Jeda hitung mundur sebelum rekam background (detik)")
     parser.add_argument("--headless", action="store_true", help="Jalankan evaluasi otomatis tanpa jendela GUI")
     parser.add_argument("--max-frames", type=int, default=90, help="Jumlah frame evaluasi")
     parser.add_argument("--out-dir", type=Path, default=Path("results"), help="Folder keluaran grafik dan CSV")
@@ -147,30 +160,79 @@ def main() -> None:
     if not stream.is_opened():
         raise RuntimeError("Gagal membuka sumber video/kamera untuk komparasi.")
 
-    stereo_engine = StereoDepthEngine(calib, matcher_type=args.matcher)
+    stereo_engine = StereoDepthEngine(calib, matcher_type=args.matcher, max_range_cm=args.max_range_cm)
     mono_engine = MonocularDepthEstimator(calib, ref_object_width_cm=args.ref_width_cm)
 
-    stereo_detector = ClassicalSceneDetector(color_preset=args.color)
+    stereo_detector = ClassicalSceneDetector(
+        color_preset=args.color,
+        focal_px=calib.focal_px,
+        baseline_cm=calib.baseline_cm,
+        max_range_cm=args.max_range_cm,
+    )
     mono_detector = ClassicalSceneDetector(color_preset=args.color)
 
+    # Homografi untuk memindahkan kotak dari citra rektifikasi stereo ke citra undistort single kamera.
+    rect_to_mono = mono_engine.new_K @ calib.R1.T @ np.linalg.inv(calib.P1[:, :3])
+
+    bg_loaded = False
     if bg_path is not None and bg_path.exists():
-        bg_raw = cv2.imread(str(bg_path))
-        if bg_raw is not None:
-            stereo_detector.set_background(cv2.remap(bg_raw, calib.map1x, calib.map1y, cv2.INTER_LINEAR))
-            mono_detector.set_background(mono_engine.undistort(bg_raw))
+        bg_raw_l = cv2.imread(str(bg_path))
+        if bg_raw_l is not None:
+            bg_rect_l = cv2.remap(bg_raw_l, calib.map1x, calib.map1y, cv2.INTER_LINEAR)
+            bg_right_path = find_matching_bg_right(bg_path)
+            stereo_bg_set = False
+            if bg_right_path is not None:
+                bg_raw_r = cv2.imread(str(bg_right_path))
+                if bg_raw_r is not None:
+                    bg_rect_r = cv2.remap(bg_raw_r, calib.map2x, calib.map2y, cv2.INTER_LINEAR)
+                    bg_disp = stereo_engine.compute_disparity(bg_rect_l, bg_rect_r)
+                    stereo_detector.set_background(bg_rect_l, bg_disp)
+                    stereo_bg_set = True
+            if not stereo_bg_set:
+                stereo_detector.set_background(bg_rect_l)
+            mono_detector.set_background(mono_engine.undistort(bg_raw_l))
+            bg_loaded = True
+
+    if not bg_loaded:
+        delay = args.bg_delay if args.mode == "live" else 0.0
+        stereo_detector.begin_background_capture(20, delay_sec=delay)
+        mono_detector.begin_background_capture(20, delay_sec=delay)
+        if args.mode == "video":
+            print("[INFO] Tanpa --bg-left: 20 frame awal video direkam sebagai background.")
+        elif args.mode == "live" and not args.headless:
+            print(f"[INFO] Kosongkan area kamera selama {delay:.1f} detik untuk merekam background otomatis.")
 
     stereo_fps = FPSMeter()
     mono_fps = FPSMeter()
     records: List[Dict[str, Any]] = []
     args.out_dir.mkdir(parents=True, exist_ok=True)
     snapshot_path = args.out_dir / "3_stereo_vs_single_frame.png"
-    # Pada mode live, perekaman data analisis hanya aktif saat pengguna menekan [C] setelah kotak ROI siap.
+    # Pada mode live, perekaman data analisis hanya aktif saat pengguna menekan [C] setelah kotak siap.
     recording_analysis = args.headless or args.mode != "live"
 
+    pick_hsv_next_click = False
+    latest_rect_left: Optional[np.ndarray] = None
+
+    def on_mouse(event: int, x: int, y: int, _flags: int, _param: object) -> None:
+        nonlocal pick_hsv_next_click
+        if event != cv2.EVENT_LBUTTONDOWN or not pick_hsv_next_click or latest_rect_left is None:
+            return
+        if x >= calib.image_size[0]:
+            return
+        lo, hi = stereo_detector.pick_object_hsv_at(latest_rect_left, x, y)
+        mono_detector.hsv_range = (lo, hi)
+        mono_detector.use_hsv_object = True
+        pick_hsv_next_click = False
+        print(f"[HSV PICKER] Warna objek disimpan: {lo} s/d {hi}")
+
+    win_name = "3. Komparasi Stereo Kamera vs Single Kamera"
     if not args.headless:
+        cv2.namedWindow(win_name)
+        cv2.setMouseCallback(win_name, on_mouse)
         print(
             "Kontrol Komparasi:\n"
-            "  [O] Pilih kotak Objek   [M] Pilih kotak Mahasiswa   [B] Rekam BG\n"
+            "  [B] Rekam ulang background    [K] Klik objek untuk simpan warna HSV\n"
+            "  [X] Hapus warna objek [K]     [O] Pilih kotak Objek   [M] Pilih kotak Mahasiswa\n"
             "  [C] Mulai/Stop Rekam Analisis (CSV + Grafik + Snapshot)   [R] Reset ROI   [Q] Keluar"
         )
 
@@ -183,10 +245,11 @@ def main() -> None:
 
             t_st0 = time.perf_counter()
             rect_l, rect_r = stereo_engine.rectify_pair(raw_l, raw_r)
+            latest_rect_left = rect_l
             disp_px = stereo_engine.compute_disparity(rect_l, rect_r)
             gray_l = cv2.cvtColor(rect_l, cv2.COLOR_BGR2GRAY)
             gray_r = cv2.cvtColor(rect_r, cv2.COLOR_BGR2GRAY)
-            st_person_ent, st_obj_ent, _ = stereo_detector.detect(rect_l)
+            st_person_ent, st_obj_ent, _ = stereo_detector.detect(rect_l, disp_px)
             st_person = (
                 stereo_engine.measure_entity(st_person_ent, disp_px, gray_l, gray_r)
                 if st_person_ent is not None
@@ -207,7 +270,18 @@ def main() -> None:
 
             t_mo0 = time.perf_counter()
             undist_l = mono_engine.undistort(raw_l)
-            mo_person_ent, mo_obj_ent, _ = mono_detector.detect(undist_l)
+            mo_person_auto, mo_obj_auto, _ = mono_detector.detect(undist_l)
+            # Single kamera memakai kotak yang sama dengan stereo supaya yang dibandingkan hanya metode pengukurannya.
+            mo_person_ent = (
+                warp_entity(st_person_ent, rect_to_mono, undist_l.shape[:2])
+                if st_person_ent is not None
+                else mo_person_auto
+            )
+            mo_obj_ent = (
+                warp_entity(st_obj_ent, rect_to_mono, undist_l.shape[:2])
+                if st_obj_ent is not None
+                else mo_obj_auto
+            )
             mo_person = mono_engine.measure_person(mo_person_ent) if mo_person_ent is not None else None
             mo_obj = mono_engine.measure_object(mo_obj_ent) if mo_obj_ent is not None else None
             mo_pair_dist = (
@@ -218,13 +292,14 @@ def main() -> None:
             mo_dt = time.perf_counter() - t_mo0
             mo_fps_val, mo_ms_val = mono_fps.update_from_duration(mo_dt)
 
-            # Render berdampingan: Stereo Kamera (kiri) vs Single Kamera (kanan).
             vis_st = rect_l.copy()
             if st_person is not None:
                 draw_entity_measurement(vis_st, st_person, (255, 175, 45), is_stereo=True)
             if st_obj is not None:
                 draw_entity_measurement(vis_st, st_obj, (75, 240, 95), is_stereo=True)
             draw_pair_distance(vis_st, st_person, st_obj, st_pair_dist)
+            if stereo_detector.bg_status:
+                draw_label_box(vis_st, [stereo_detector.bg_status], (16, 56), (0, 200, 255))
             rec_tag = f"REC({len(records)})" if recording_analysis else "STANDBY [C]:Rekam"
             draw_top_bar(vis_st, "STEREO KAMERA", st_fps_val, st_ms_val, f"B={calib.baseline_cm:.1f}cm | {rec_tag}")
 
@@ -239,7 +314,7 @@ def main() -> None:
                 "SINGLE KAMERA",
                 mo_fps_val,
                 mo_ms_val,
-                f"W_ref={mono_engine.ref_object_width_cm:.1f}cm | [O/M]ROI [C]Rekam",
+                f"W_ref={mono_engine.ref_object_width_cm:.1f}cm | [B]BG [K]Warna [O/M]ROI [C]Rekam",
             )
 
             gt_info = gt_frames_map.get(frame_idx % max(len(gt_frames_map), 1)) if gt_frames_map else None
@@ -295,25 +370,32 @@ def main() -> None:
                     break
                 continue
 
-            cv2.imshow("3. Komparasi Stereo Kamera vs Single Kamera", board)
+            cv2.imshow(win_name, board)
             key = cv2.waitKey(1) & 0xFF
             if key in (ord("q"), 27):
                 break
             if key == ord("b"):
-                stereo_detector.set_background(rect_l)
-                mono_detector.set_background(undist_l)
+                delay = args.bg_delay if args.mode == "live" else 0.0
+                stereo_detector.begin_background_capture(20, delay_sec=delay)
+                mono_detector.begin_background_capture(20, delay_sec=delay)
+                print("[INFO] Memulai perekaman ulang background stereo dan single kamera.")
+            elif key == ord("k"):
+                pick_hsv_next_click = True
+                print("[INFO] Klik kiri pada objek di panel Stereo untuk menyimpan warna HSV.")
+            elif key == ord("x"):
+                stereo_detector.clear_object_color()
+                mono_detector.clear_object_color()
+                print("[OK] Warna objek tersimpan dihapus.")
             elif key == ord("o"):
                 roi = cv2.selectROI("Pilih Kotak Objek (ENTER untuk konfirmasi)", rect_l, fromCenter=False)
                 cv2.destroyWindow("Pilih Kotak Objek (ENTER untuk konfirmasi)")
                 if roi[2] > 10 and roi[3] > 10:
                     stereo_detector.set_manual_object_roi(rect_l, roi)
-                    mono_detector.set_manual_object_roi(undist_l, roi)
             elif key == ord("m"):
                 roi = cv2.selectROI("Pilih Kotak Mahasiswa (ENTER untuk konfirmasi)", rect_l, fromCenter=False)
                 cv2.destroyWindow("Pilih Kotak Mahasiswa (ENTER untuk konfirmasi)")
                 if roi[2] > 10 and roi[3] > 10:
                     stereo_detector.set_manual_person_roi(rect_l, roi)
-                    mono_detector.set_manual_person_roi(undist_l, roi)
             elif key == ord("c"):
                 recording_analysis = not recording_analysis
                 if recording_analysis:

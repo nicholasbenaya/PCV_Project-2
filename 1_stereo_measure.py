@@ -1,7 +1,7 @@
 import argparse
 import time
 from pathlib import Path
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -11,6 +11,7 @@ from core.camera_stream import FPSMeter, StereoVideoStream, parse_source
 from core.detector import ClassicalSceneDetector, HSV_OBJECT_PRESETS
 from core.hud_renderer import (
     draw_entity_measurement,
+    draw_label_box,
     draw_pair_distance,
     draw_ruler_segment,
     draw_top_bar,
@@ -18,7 +19,7 @@ from core.hud_renderer import (
 from core.stereo_depth import StereoDepthEngine
 
 
-def resolve_inputs(args: argparse.Namespace) -> Tuple[str, str, Path | None]:
+def resolve_inputs(args: argparse.Namespace) -> Tuple[str, str, Optional[Path]]:
     if args.mode == "synthetic":
         syn_dir = Path("data/synthetic")
         if not (syn_dir / "video_left.mp4").exists():
@@ -31,18 +32,34 @@ def resolve_inputs(args: argparse.Namespace) -> Tuple[str, str, Path | None]:
     return args.left, args.right, bg_candidate
 
 
+def find_matching_bg_right(bg_left_path: Path) -> Optional[Path]:
+    if "left" not in bg_left_path.name:
+        return None
+    candidate = bg_left_path.with_name(bg_left_path.name.replace("left", "right"))
+    if candidate != bg_left_path and candidate.exists():
+        return candidate
+    return None
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="1 & 2. Pengukuran Jarak/Tinggi/Lebar Objek & Mahasiswa dengan Stereo Kamera + FPS."
     )
     parser.add_argument("--mode", choices=["live", "video", "synthetic"], default="live", help="Mode sumber input")
-    parser.add_argument("--left", default="0", help="Indeks kamera atau path video kiri")
-    parser.add_argument("--right", default="1", help="Indeks kamera atau path video kanan")
+    parser.add_argument("--left", default="1", help="Indeks kamera atau path video kiri (default: 1)")
+    parser.add_argument("--right", default="2", help="Indeks kamera atau path video kanan (default: 2)")
     parser.add_argument("--sbs", default=None, help="Indeks/file video stereo side-by-side tunggal")
     parser.add_argument("--bg-left", default=None, help="Path foto background kosong kamera kiri (opsional)")
     parser.add_argument("--calib", type=Path, default=Path("data/stereo_params.npz"), help="File parameter kalibrasi")
-    parser.add_argument("--color", choices=list(HSV_OBJECT_PRESETS.keys()), default="hijau", help="Preset warna objek")
+    parser.add_argument(
+        "--color",
+        choices=list(HSV_OBJECT_PRESETS.keys()),
+        default=None,
+        help="Preset warna objek opsional (default: warna [K] tersimpan atau deteksi otomatis)",
+    )
     parser.add_argument("--matcher", choices=["sgbm", "bm"], default="sgbm", help="Algoritma stereo matching")
+    parser.add_argument("--max-range-cm", type=float, default=800.0, help="Batas jarak maksimum valid (cm)")
+    parser.add_argument("--bg-delay", type=float, default=3.0, help="Jeda hitung mundur sebelum rekam background (detik)")
     parser.add_argument("--headless", action="store_true", help="Jalankan tanpa GUI dan simpan hasil ke folder results/")
     parser.add_argument("--max-frames", type=int, default=90, help="Batas frame pada mode headless")
     parser.add_argument(
@@ -68,19 +85,43 @@ def main() -> None:
     if not stream.is_opened():
         raise RuntimeError("Stream stereo gagal dibuka. Cek argumen --left dan --right.")
 
-    engine = StereoDepthEngine(calib, matcher_type=args.matcher)
-    detector = ClassicalSceneDetector(color_preset=args.color)
+    engine = StereoDepthEngine(calib, matcher_type=args.matcher, max_range_cm=args.max_range_cm)
+    detector = ClassicalSceneDetector(
+        color_preset=args.color,
+        focal_px=calib.focal_px,
+        baseline_cm=calib.baseline_cm,
+        max_range_cm=args.max_range_cm,
+    )
     fps_meter = FPSMeter()
 
+    bg_loaded = False
     if bg_left_path is not None and bg_left_path.exists():
-        bg_raw = cv2.imread(str(bg_left_path))
-        if bg_raw is not None:
-            bg_rect = cv2.remap(bg_raw, calib.map1x, calib.map1y, cv2.INTER_LINEAR)
-            detector.set_background(bg_rect)
+        bg_raw_l = cv2.imread(str(bg_left_path))
+        if bg_raw_l is not None:
+            bg_rect_l = cv2.remap(bg_raw_l, calib.map1x, calib.map1y, cv2.INTER_LINEAR)
+            bg_right_path = find_matching_bg_right(bg_left_path)
+            if bg_right_path is not None:
+                bg_raw_r = cv2.imread(str(bg_right_path))
+                if bg_raw_r is not None:
+                    bg_rect_r = cv2.remap(bg_raw_r, calib.map2x, calib.map2y, cv2.INTER_LINEAR)
+                    bg_disp = engine.compute_disparity(bg_rect_l, bg_rect_r)
+                    detector.set_background(bg_rect_l, bg_disp)
+                    bg_loaded = True
+            if not bg_loaded:
+                detector.set_background(bg_rect_l)
+                bg_loaded = True
+
+    if not bg_loaded:
+        delay = args.bg_delay if args.mode == "live" else 0.0
+        detector.begin_background_capture(20, delay_sec=delay)
+        if args.mode == "video":
+            print("[INFO] Tanpa --bg-left: 20 frame awal video direkam sebagai background (pastikan frame awal kosong).")
+        elif args.mode == "live" and not args.headless:
+            print(f"[INFO] Kosongkan area kamera selama {delay:.1f} detik untuk merekam background otomatis.")
 
     ruler_pts: List[Tuple[int, int]] = []
     pick_hsv_next_click = False
-    latest_rect_left: np.ndarray | None = None
+    latest_rect_left: Optional[np.ndarray] = None
 
     def on_mouse(event: int, x: int, y: int, _flags: int, _param: object) -> None:
         nonlocal pick_hsv_next_click, ruler_pts
@@ -91,7 +132,7 @@ def main() -> None:
         if pick_hsv_next_click:
             lo, hi = detector.pick_object_hsv_at(latest_rect_left, x, y)
             pick_hsv_next_click = False
-            print(f"[HSV PICKER] Rentang warna objek diperbarui ke: {lo} s/d {hi}")
+            print(f"[HSV PICKER] Warna objek disimpan: {lo} s/d {hi}")
             return
         if len(ruler_pts) >= 2:
             ruler_pts = [(x, y)]
@@ -104,10 +145,10 @@ def main() -> None:
         cv2.setMouseCallback(win_name, on_mouse)
         print(
             "Kontrol Interaktif:\n"
-            "  [B] Rekam background kosong   [K] Klik objek untuk kalibrasi warna HSV\n"
-            "  [O] Pilih kotak ROI Objek     [M] Pilih kotak ROI Mahasiswa\n"
-            "  [R] Reset ROI & mistar 3D     [G] Ganti SGBM / BM (bandingkan FPS)\n"
-            "  [S] Simpan screenshot         [Klik Kiri 2x] Mistar ukur 3D bebas   [Q] Keluar"
+            "  [B] Rekam ulang background    [K] Klik objek untuk simpan warna HSV\n"
+            "  [X] Hapus warna objek [K]     [O] Pilih kotak ROI Objek\n"
+            "  [M] Pilih kotak ROI Mahasiswa [R] Reset ROI & mistar 3D\n"
+            "  [G] Ganti SGBM / BM (FPS)     [S]/[C] Simpan screenshot   [Q] Keluar"
         )
 
     frame_count = 0
@@ -125,7 +166,7 @@ def main() -> None:
             gray_l = cv2.cvtColor(rect_l, cv2.COLOR_BGR2GRAY)
             gray_r = cv2.cvtColor(rect_r, cv2.COLOR_BGR2GRAY)
 
-            person_ent, obj_ent, debug_mask = detector.detect(rect_l)
+            person_ent, obj_ent, debug_mask = detector.detect(rect_l, disp_px)
             person_meas = (
                 engine.measure_entity(person_ent, disp_px, gray_l, gray_r)
                 if person_ent is not None
@@ -155,8 +196,10 @@ def main() -> None:
                 pts_3d = [engine.point_to_3d(px, py, disp_px) for (px, py) in ruler_pts]
                 draw_ruler_segment(vis_left, ruler_pts, pts_3d)
 
+            if detector.bg_status:
+                draw_label_box(vis_left, [detector.bg_status], (16, 56), (0, 200, 255))
+
             disp_vis = engine.colorize_disparity(disp_px)
-            # Tampilkan PiP mask segmentasi klasik di sudut kanan bawah peta disparitas.
             pip_w, pip_h = 160, 120
             pip = cv2.resize(debug_mask, (pip_w, pip_h))
             cv2.rectangle(pip, (0, 0), (pip_w - 1, pip_h - 1), (180, 180, 180), 1)
@@ -166,7 +209,7 @@ def main() -> None:
             combined = np.hstack([vis_left, disp_vis])
             info = (
                 f"Stereo {engine.matcher_type.upper()} | f={calib.focal_px:.0f}px | "
-                f"Baseline={calib.baseline_cm:.2f}cm | [B]BG [K]HSV [O/M]ROI [G]Matcher"
+                f"B={calib.baseline_cm:.2f}cm | [B]BG [K]Warna [X]Hapus [O/M]ROI"
             )
             draw_top_bar(combined, "STEREO VISION 3D MEASUREMENT", fps_val, ms_val, info)
 
@@ -185,11 +228,15 @@ def main() -> None:
             if key in (ord("q"), 27):
                 break
             if key == ord("b"):
-                detector.set_background(rect_l)
-                print("[OK] Frame referensi background stereo diperbarui.")
+                delay = args.bg_delay if args.mode == "live" else 0.0
+                detector.begin_background_capture(20, delay_sec=delay)
+                print("[INFO] Memulai perekaman ulang background stereo.")
             elif key == ord("k"):
                 pick_hsv_next_click = True
-                print("[INFO] Klik kiri pada objek di panel kiri untuk mengambil sampel warna HSV.")
+                print("[INFO] Klik kiri pada objek di panel kiri untuk menyimpan warna HSV.")
+            elif key == ord("x"):
+                detector.clear_object_color()
+                print("[OK] Warna objek tersimpan dihapus; kembali ke deteksi kedalaman/terpisah.")
             elif key == ord("o"):
                 roi = cv2.selectROI("Pilih Kotak Objek (ENTER untuk konfirmasi)", rect_l, fromCenter=False)
                 cv2.destroyWindow("Pilih Kotak Objek (ENTER untuk konfirmasi)")

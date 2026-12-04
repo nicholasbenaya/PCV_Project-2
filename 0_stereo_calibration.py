@@ -1,7 +1,7 @@
 import argparse
 import time
 from pathlib import Path
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -42,6 +42,7 @@ def calibrate_from_folders(
     square_size_cm: float,
     out_npz: Path,
     epipolar_preview_path: Path,
+    expected_baseline_cm: Optional[float] = None,
 ) -> StereoCalibrationData:
     left_files = sorted(list(left_dir.glob("*.png")) + list(left_dir.glob("*.jpg")))
     right_files = sorted(list(right_dir.glob("*.png")) + list(right_dir.glob("*.jpg")))
@@ -146,6 +147,19 @@ def calibrate_from_folders(
         f"[OK] Focal Rectified: {calib.focal_px:.2f} px | Baseline Terukur: {calib.baseline_cm:.2f} cm | "
         f"Disimpan ke: {out_npz}"
     )
+    if expected_baseline_cm is not None and calib.baseline_cm > 1e-3:
+        ratio = float(expected_baseline_cm) / float(calib.baseline_cm)
+        if abs(ratio - 1.0) > 0.08:
+            implied_sq = float(square_size_cm) * ratio
+            print(
+                f"[PERINGATAN] Baseline terukur ({calib.baseline_cm:.2f} cm) berbeda dari target "
+                f"({expected_baseline_cm:.2f} cm). Kemungkinan ukuran kotak sebenarnya ~{implied_sq:.2f} cm."
+            )
+        else:
+            print(
+                f"[OK] Baseline terukur ({calib.baseline_cm:.2f} cm) sesuai dengan target "
+                f"({expected_baseline_cm:.2f} cm)."
+            )
     return calib
 
 
@@ -307,6 +321,7 @@ def run_interactive_capture(args: argparse.Namespace) -> None:
                         args.square_cm,
                         args.out,
                         args.epipolar_out,
+                        expected_baseline_cm=args.expected_baseline_cm,
                     )
                     preview = cv2.imread(str(args.epipolar_out))
                     if preview is not None:
@@ -321,14 +336,20 @@ def run_interactive_capture(args: argparse.Namespace) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description="0. Kalibrasi Stereo Kamera dengan Papan Catur.")
     parser.add_argument("--mode", choices=["live", "folder", "synthetic"], default="live", help="Sumber citra kalibrasi")
-    parser.add_argument("--left", default="0", help="Indeks/URL kamera kiri untuk mode live")
-    parser.add_argument("--right", default="1", help="Indeks/URL kamera kanan untuk mode live")
+    parser.add_argument("--left", default="1", help="Indeks/URL kamera kiri untuk mode live (default: 1)")
+    parser.add_argument("--right", default="2", help="Indeks/URL kamera kanan untuk mode live (default: 2)")
     parser.add_argument("--sbs", default=None, help="Indeks kamera stereo side-by-side tunggal")
     parser.add_argument("--width", type=int, default=640, help="Lebar resolusi kamera")
     parser.add_argument("--height", type=int, default=480, help="Tinggi resolusi kamera")
     parser.add_argument("--cols", type=int, default=9, help="Jumlah sudut dalam horizontal papan catur")
     parser.add_argument("--rows", type=int, default=6, help="Jumlah sudut dalam vertikal papan catur")
     parser.add_argument("--square-cm", type=float, default=2.5, help="Ukuran sisi 1 kotak papan catur dalam cm")
+    parser.add_argument(
+        "--expected-baseline-cm",
+        type=float,
+        default=None,
+        help="Jarak antar lensa kamera fisik (cm) untuk memverifikasi skala kalibrasi",
+    )
     parser.add_argument("--capture-dir", type=Path, default=Path("data/raw_captures"), help="Folder foto papan catur")
     parser.add_argument("--out", type=Path, default=Path("data/stereo_params.npz"), help="File parameter hasil kalibrasi")
     parser.add_argument(
@@ -363,6 +384,7 @@ def main() -> None:
         args.square_cm,
         args.out,
         args.epipolar_out,
+        expected_baseline_cm=args.expected_baseline_cm,
     )
     if args.show:
         img = cv2.imread(str(args.epipolar_out))

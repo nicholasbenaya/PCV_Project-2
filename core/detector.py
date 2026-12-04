@@ -1,8 +1,15 @@
-from dataclasses import dataclass
-from typing import Dict, Optional, Tuple
+import json
+import time
+import warnings
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
+
+OBJECT_COLOR_PATH = Path("data/object_color.json")
+HsvRange = Tuple[Tuple[int, int, int], Tuple[int, int, int]]
 
 
 @dataclass
@@ -13,6 +20,17 @@ class TrackedEntity:
     mask: Optional[np.ndarray]
     contour: Optional[np.ndarray]
     rotated_size_px: Tuple[float, float]
+    source: str = "auto"
+
+
+@dataclass
+class _Component:
+    mask: np.ndarray
+    contour: np.ndarray
+    bbox: Tuple[int, int, int, int]
+    area: float
+    disp_med: Optional[float]
+    z_cm: Optional[float]
 
 
 class MedianFlowBoxTracker:
@@ -106,34 +124,192 @@ HSV_OBJECT_PRESETS: Dict[str, Tuple[Tuple[int, int, int], Tuple[int, int, int]]]
 }
 
 
-class ClassicalSceneDetector:
-    """Detektor siluet Mahasiswa dan Objek murni berbasis segmentasi warna, absdiff, dan kontur."""
+def save_object_color(hsv_range: HsvRange, path: Path = OBJECT_COLOR_PATH) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lo, hi = hsv_range
+    path.write_text(
+        json.dumps({"lo": [int(v) for v in lo], "hi": [int(v) for v in hi]}),
+        encoding="utf-8",
+    )
 
-    def __init__(self, color_preset: str = "hijau", min_area_px: int = 900) -> None:
-        self.min_area_px = min_area_px
-        self.bg_lab: Optional[np.ndarray] = None
+
+def load_object_color(path: Path = OBJECT_COLOR_PATH) -> Optional[HsvRange]:
+    if not path.exists():
+        return None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        lo = tuple(int(v) for v in raw["lo"])
+        hi = tuple(int(v) for v in raw["hi"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if len(lo) != 3 or len(hi) != 3:
+        return None
+    return (lo, hi)  # type: ignore[return-value]
+
+
+def bbox_iou(a: Tuple[float, float, float, float], b: Tuple[float, float, float, float]) -> float:
+    ax, ay, aw, ah = a
+    bx, by, bw, bh = b
+    ix0, iy0 = max(ax, bx), max(ay, by)
+    ix1, iy1 = min(ax + aw, bx + bw), min(ay + ah, by + bh)
+    inter = max(0.0, ix1 - ix0) * max(0.0, iy1 - iy0)
+    union = aw * ah + bw * bh - inter
+    return float(inter / union) if union > 0 else 0.0
+
+
+def warp_entity(entity: TrackedEntity, H: np.ndarray, shape_hw: Tuple[int, int]) -> TrackedEntity:
+    """Memindahkan kotak dan mask dari citra rektifikasi stereo ke citra undistort single kamera."""
+    img_h, img_w = shape_hw
+    x, y, w, h = entity.bbox
+    H_f32 = np.asarray(H, dtype=np.float32)
+    corners = np.array([[[x, y]], [[x + w, y]], [[x + w, y + h]], [[x, y + h]]], dtype=np.float32)
+    pts = cv2.perspectiveTransform(corners, H_f32).reshape(-1, 2)
+    x0 = int(np.clip(np.floor(pts[:, 0].min()), 0, img_w - 1))
+    y0 = int(np.clip(np.floor(pts[:, 1].min()), 0, img_h - 1))
+    x1 = int(np.clip(np.ceil(pts[:, 0].max()), x0 + 1, img_w))
+    y1 = int(np.clip(np.ceil(pts[:, 1].max()), y0 + 1, img_h))
+    c = cv2.perspectiveTransform(np.array([[entity.centroid_px]], dtype=np.float32), H_f32).reshape(2)
+    mask = None
+    if entity.mask is not None:
+        mask = cv2.warpPerspective(entity.mask, H_f32, (img_w, img_h), flags=cv2.INTER_NEAREST)
+    return TrackedEntity(
+        label=entity.label,
+        bbox=(x0, y0, x1 - x0, y1 - y0),
+        centroid_px=(float(c[0]), float(c[1])),
+        mask=mask,
+        contour=None,
+        rotated_size_px=(float(x1 - x0), float(y1 - y0)),
+        source=entity.source,
+    )
+
+
+class ClassicalSceneDetector:
+    """Detektor Mahasiswa dan Objek klasik: background median, kompensasi gain, validasi kedalaman stereo, dan kontur."""
+
+    def __init__(
+        self,
+        color_preset: Optional[str] = None,
+        min_area_frac: float = 0.0025,
+        focal_px: Optional[float] = None,
+        baseline_cm: Optional[float] = None,
+        max_range_cm: float = 800.0,
+        held_gap_cm: float = 15.0,
+        hold_frames: int = 8,
+    ) -> None:
+        self.min_area_frac = min_area_frac
+        self.focal_px = focal_px
+        self.baseline_cm = baseline_cm
+        self.max_range_cm = max_range_cm
+        self.held_gap_cm = held_gap_cm
+        self.hold_frames = hold_frames
+
         self.bg_bgr: Optional[np.ndarray] = None
-        self.mog2 = cv2.createBackgroundSubtractorMOG2(history=250, varThreshold=30, detectShadows=False)
-        self.hsv_range = HSV_OBJECT_PRESETS.get(color_preset, HSV_OBJECT_PRESETS["hijau"])
-        self.use_hsv_object = True
+        self.bg_disp: Optional[np.ndarray] = None
+        self.bg_status = ""
+        self._bg_frames: List[np.ndarray] = []
+        self._bg_disps: List[np.ndarray] = []
+        self._bg_target = 0
+        self._bg_start_time = 0.0
+
+        if color_preset in HSV_OBJECT_PRESETS:
+            self.hsv_range: HsvRange = HSV_OBJECT_PRESETS[color_preset]
+            self.use_hsv_object = True
+        else:
+            saved = load_object_color()
+            self.hsv_range = saved if saved is not None else HSV_OBJECT_PRESETS["hijau"]
+            self.use_hsv_object = saved is not None
 
         self.obj_roi_tracker = MedianFlowBoxTracker()
         self.person_roi_tracker = MedianFlowBoxTracker()
+        self._track: Dict[str, Optional[dict]] = {"person": None, "obj": None}
 
         self._kern_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-        self._kern_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
-        self._kern_dilate = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+        self._kern_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
+        self._kern_close_small = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+        self._kern_dilate = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
 
-    def set_background(self, rect_left_bgr: np.ndarray) -> None:
-        blur = cv2.GaussianBlur(rect_left_bgr, (5, 5), 0)
-        self.bg_bgr = blur
-        self.bg_lab = cv2.cvtColor(blur, cv2.COLOR_BGR2LAB)
+    @property
+    def has_depth(self) -> bool:
+        return self.focal_px is not None and self.baseline_cm is not None
+
+    @property
+    def min_disparity_px(self) -> float:
+        if not self.has_depth:
+            return 1.5
+        return max(1.5, float(self.focal_px * self.baseline_cm / self.max_range_cm))
+
+    @property
+    def bg_ready(self) -> bool:
+        return self.bg_bgr is not None
+
+    @property
+    def capturing_background(self) -> bool:
+        return self._bg_target > 0
+
+    def begin_background_capture(self, num_frames: int = 20, delay_sec: float = 3.0) -> None:
+        self._bg_frames.clear()
+        self._bg_disps.clear()
+        self._bg_target = max(1, int(num_frames))
+        self._bg_start_time = time.perf_counter() + max(0.0, float(delay_sec))
+        if delay_sec > 0.0:
+            self.bg_status = f"Kosongkan area kamera: background direkam dalam {delay_sec:.1f} s"
+        else:
+            self.bg_status = f"Merekam background 0/{self._bg_target} (jangan masuk frame)"
+
+    def _accumulate_background(self, frame: np.ndarray, disp: Optional[np.ndarray]) -> None:
+        now = time.perf_counter()
+        if now < self._bg_start_time:
+            remaining = max(0.0, self._bg_start_time - now)
+            self.bg_status = f"Kosongkan area kamera: background direkam dalam {remaining:.1f} s"
+            return
+
+        self._bg_frames.append(cv2.GaussianBlur(frame, (5, 5), 0))
+        if disp is not None and self.has_depth:
+            self._bg_disps.append(disp.astype(np.float32))
+
+        n = len(self._bg_frames)
+        self.bg_status = f"Merekam background {n}/{self._bg_target} (jangan masuk frame)"
+        if n >= self._bg_target:
+            bg = np.median(np.stack(self._bg_frames, axis=0), axis=0).astype(np.uint8)
+            bg_disp: Optional[np.ndarray] = None
+            if self._bg_disps:
+                stack = np.stack(self._bg_disps, axis=0).astype(np.float32)
+                stack[stack <= self.min_disparity_px] = np.nan
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", RuntimeWarning)
+                    med_disp = np.nanmedian(stack, axis=0)
+                bg_disp = np.nan_to_num(med_disp, nan=0.0).astype(np.float32)
+            self._apply_background(bg, bg_disp)
+            self._bg_target = 0
+            self._bg_frames.clear()
+            self._bg_disps.clear()
+            print("[OK] Background terekam")
+
+    def set_background(self, frame: np.ndarray, disp: Optional[np.ndarray] = None) -> None:
+        blur = cv2.GaussianBlur(frame, (5, 5), 0)
+        bg_disp: Optional[np.ndarray] = None
+        if disp is not None and self.has_depth:
+            bg_disp = cv2.medianBlur(disp.astype(np.float32), 5)
+            bg_disp[bg_disp <= self.min_disparity_px] = 0.0
+        self._apply_background(blur, bg_disp)
+
+    def _apply_background(self, bg_blur: np.ndarray, bg_disp: Optional[np.ndarray]) -> None:
+        self.bg_bgr = bg_blur
+        self.bg_disp = bg_disp
+        self._track = {"person": None, "obj": None}
+        self.bg_status = ""
 
     def clear_background(self) -> None:
         self.bg_bgr = None
-        self.bg_lab = None
+        self.bg_disp = None
+        self._bg_target = 0
+        self._bg_frames.clear()
+        self._bg_disps.clear()
+        self.bg_status = ""
 
-    def pick_object_hsv_at(self, rect_left_bgr: np.ndarray, x: int, y: int, patch: int = 9) -> Tuple[Tuple[int, int, int], Tuple[int, int, int]]:
+    def pick_object_hsv_at(
+        self, rect_left_bgr: np.ndarray, x: int, y: int, patch: int = 9
+    ) -> HsvRange:
         H, W = rect_left_bgr.shape[:2]
         x0, x1 = max(0, x - patch), min(W, x + patch + 1)
         y0, y1 = max(0, y - patch), min(H, y + patch + 1)
@@ -144,7 +320,12 @@ class ClassicalSceneDetector:
         hi = (min(179, h_val + 14), 255, 255)
         self.hsv_range = (lo, hi)
         self.use_hsv_object = True
+        save_object_color(self.hsv_range)
         return self.hsv_range
+
+    def clear_object_color(self) -> None:
+        self.use_hsv_object = False
+        OBJECT_COLOR_PATH.unlink(missing_ok=True)
 
     def set_manual_object_roi(self, rect_left_bgr: np.ndarray, bbox: Tuple[int, int, int, int]) -> None:
         self.obj_roi_tracker.init(rect_left_bgr, bbox)
@@ -155,60 +336,15 @@ class ClassicalSceneDetector:
     def reset_manual_rois(self) -> None:
         self.obj_roi_tracker.clear()
         self.person_roi_tracker.clear()
-
-    def _skin_mask(self, bgr: np.ndarray) -> np.ndarray:
-        ycrcb = cv2.cvtColor(bgr, cv2.COLOR_BGR2YCR_CB)
-        skin = cv2.inRange(ycrcb, (45, 133, 77), (250, 177, 128))
-        return cv2.morphologyEx(skin, cv2.MORPH_OPEN, self._kern_open)
-
-    def _foreground_mask(self, blur_bgr: np.ndarray) -> np.ndarray:
-        if self.bg_bgr is not None and self.bg_lab is not None:
-            d_bgr = cv2.absdiff(blur_bgr, self.bg_bgr)
-            b_ch, g_ch, r_ch = cv2.split(d_bgr)
-            max_bgr = cv2.max(b_ch, cv2.max(g_ch, r_ch))
-            _, fg_bgr = cv2.threshold(max_bgr, 22, 255, cv2.THRESH_BINARY)
-
-            lab = cv2.cvtColor(blur_bgr, cv2.COLOR_BGR2LAB)
-            d_lab = cv2.absdiff(lab, self.bg_lab)
-            _, a_ch, b_lab_ch = cv2.split(d_lab)
-            max_ab = cv2.max(a_ch, b_lab_ch)
-            _, fg_ab = cv2.threshold(max_ab, 12, 255, cv2.THRESH_BINARY)
-            fg = cv2.bitwise_or(fg_bgr, fg_ab)
-        else:
-            fg = self.mog2.apply(blur_bgr, learningRate=0.002)
-            fg = cv2.bitwise_or(fg, self._skin_mask(blur_bgr))
-
-        fg = cv2.morphologyEx(fg, cv2.MORPH_OPEN, self._kern_open)
-        fg = cv2.morphologyEx(fg, cv2.MORPH_CLOSE, self._kern_close)
-        return fg
+        self._track = {"person": None, "obj": None}
 
     @staticmethod
-    def _entity_from_contour(label: str, cnt: np.ndarray, shape_hw: Tuple[int, int]) -> TrackedEntity:
-        x, y, w, h = cv2.boundingRect(cnt)
-        M = cv2.moments(cnt)
-        if M["m00"] > 1e-5:
-            cx = float(M["m10"] / M["m00"])
-            cy = float(M["m01"] / M["m00"])
-        else:
-            cx = x + 0.5 * w
-            cy = y + 0.5 * h
-
-        mask = np.zeros(shape_hw, dtype=np.uint8)
-        cv2.drawContours(mask, [cnt], -1, 255, thickness=-1)
-        (_, _), (rw, rh), _ = cv2.minAreaRect(cnt)
-        rot_w = float(min(rw, rh)) if rw > 0 and rh > 0 else float(w)
-        rot_h = float(max(rw, rh)) if rw > 0 and rh > 0 else float(h)
-        return TrackedEntity(
-            label=label,
-            bbox=(x, y, w, h),
-            centroid_px=(cx, cy),
-            mask=mask,
-            contour=cnt,
-            rotated_size_px=(rot_w, rot_h),
-        )
-
-    @staticmethod
-    def _entity_from_bbox(label: str, bbox: Tuple[int, int, int, int], shape_hw: Tuple[int, int]) -> TrackedEntity:
+    def _entity_from_bbox(
+        label: str,
+        bbox: Tuple[int, int, int, int],
+        shape_hw: Tuple[int, int],
+        source: str = "manual",
+    ) -> TrackedEntity:
         x, y, w, h = bbox
         mask = np.zeros(shape_hw, dtype=np.uint8)
         # Ambil bagian tengah 70% kotak agar piksel latar di sudut kotak tidak ikut terhitung kedalamannya.
@@ -224,74 +360,295 @@ class ClassicalSceneDetector:
             mask=mask,
             contour=None,
             rotated_size_px=(float(w), float(h)),
+            source=source,
         )
 
-    def detect(self, rect_left_bgr: np.ndarray) -> Tuple[Optional[TrackedEntity], Optional[TrackedEntity], np.ndarray]:
-        shape_hw = rect_left_bgr.shape[:2]
-        blur = cv2.GaussianBlur(rect_left_bgr, (5, 5), 0)
-        fg_mask = self._foreground_mask(blur)
-        skin_mask = self._skin_mask(blur)
+    def _color_foreground(self, blur: np.ndarray) -> np.ndarray:
+        assert self.bg_bgr is not None
+        # Kompensasi perubahan kecerahan global akibat auto-exposure webcam.
+        med_blur = np.median(blur[::4, ::4].reshape(-1, 3), axis=0) + 1.0
+        med_bg = np.median(self.bg_bgr[::4, ::4].reshape(-1, 3), axis=0) + 1.0
+        gains = np.clip(med_blur / med_bg, 0.6, 1.6)
+        bg_adj = np.clip(self.bg_bgr.astype(np.float32) * gains.reshape(1, 1, 3), 0, 255).astype(np.uint8)
 
-        obj_entity: Optional[TrackedEntity] = None
+        d_bgr = cv2.absdiff(blur, bg_adj)
+        b_ch, g_ch, r_ch = cv2.split(d_bgr)
+        max_bgr = cv2.max(b_ch, cv2.max(g_ch, r_ch))
+        _, fg_bgr = cv2.threshold(max_bgr, 28, 255, cv2.THRESH_BINARY)
+
+        lab_blur = cv2.cvtColor(blur, cv2.COLOR_BGR2LAB)
+        lab_bg = cv2.cvtColor(bg_adj, cv2.COLOR_BGR2LAB)
+        d_ab = cv2.max(
+            cv2.absdiff(lab_blur[:, :, 1], lab_bg[:, :, 1]),
+            cv2.absdiff(lab_blur[:, :, 2], lab_bg[:, :, 2]),
+        )
+        _, fg_ab = cv2.threshold(d_ab, 10, 255, cv2.THRESH_BINARY)
+        return cv2.bitwise_or(fg_bgr, fg_ab)
+
+    def _component_from_contour(
+        self,
+        c: np.ndarray,
+        shape_hw: Tuple[int, int],
+        d_f: Optional[np.ndarray],
+        valid: Optional[np.ndarray],
+        clip_mask: Optional[np.ndarray] = None,
+    ) -> _Component:
+        mask = np.zeros(shape_hw, dtype=np.uint8)
+        cv2.drawContours(mask, [c], -1, 255, thickness=-1)
+        if clip_mask is not None:
+            mask = cv2.bitwise_and(mask, clip_mask)
+            bbox = cv2.boundingRect(mask)
+            area = float(cv2.countNonZero(mask))
+        else:
+            bbox = cv2.boundingRect(c)
+            area = float(cv2.contourArea(c))
+
+        disp_med: Optional[float] = None
+        z_cm: Optional[float] = None
+        if d_f is not None and valid is not None and self.has_depth:
+            vals = d_f[(mask > 0) & valid]
+            if vals.size >= 30:
+                med_val = float(np.median(vals))
+                if med_val > self.min_disparity_px:
+                    disp_med = med_val
+                    z_cm = float(self.focal_px * self.baseline_cm / med_val)
+
+        return _Component(
+            mask=mask,
+            contour=c,
+            bbox=bbox,
+            area=area,
+            disp_med=disp_med,
+            z_cm=z_cm,
+        )
+
+    def _build_components(
+        self, fg: np.ndarray, d_f: Optional[np.ndarray], valid: Optional[np.ndarray]
+    ) -> List[_Component]:
+        H, W = fg.shape[:2]
+        min_area = self.min_area_frac * float(H * W)
+        cnts, _ = cv2.findContours(fg, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        return [
+            self._component_from_contour(c, (H, W), d_f, valid)
+            for c in cnts
+            if cv2.contourArea(c) >= min_area
+        ]
+
+    def _pick_person(self, comps: List[_Component], img_h: int, img_w: int) -> Optional[_Component]:
+        if not comps:
+            return None
+        prev = self._track["person"]
+        prev_bbox = prev["bbox"] if prev is not None else None
+        best: Optional[_Component] = None
+        best_score = -1.0
+
+        for comp in comps:
+            _, _, w, h = comp.bbox
+            if self.has_depth and comp.z_cm is not None:
+                if (float(h) * comp.z_cm / self.focal_px) < 45.0:
+                    continue
+            else:
+                if float(h) < 0.22 * float(img_h):
+                    continue
+            tall_bonus = 1.3 if h >= w else 1.0
+            iou_bonus = (1.0 + 2.0 * bbox_iou(prev_bbox, comp.bbox)) if prev_bbox is not None else 1.0
+            score = comp.area * tall_bonus * iou_bonus
+            if score > best_score:
+                best_score = score
+                best = comp
+
+        if best is not None:
+            return best
+        large = [c for c in comps if c.area >= 0.03 * float(img_h * img_w)]
+        return max(large, key=lambda c: c.area) if large else None
+
+    def _held_object(
+        self, person: _Component, d_f: Optional[np.ndarray], valid: Optional[np.ndarray]
+    ) -> Optional[_Component]:
+        if not self.has_depth or d_f is None or valid is None or person.z_cm is None:
+            return None
+        z_near = person.z_cm - self.held_gap_cm
+        if z_near <= 20.0:
+            return None
+        d_thr = float(self.focal_px * self.baseline_cm / z_near)
+        near = ((person.mask > 0) & valid & (d_f > d_thr)).astype(np.uint8) * 255
+        near = cv2.morphologyEx(near, cv2.MORPH_OPEN, self._kern_open)
+        near = cv2.morphologyEx(near, cv2.MORPH_CLOSE, self._kern_close_small)
+        cnts, _ = cv2.findContours(near, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        min_a = max(300.0, 0.015 * person.area)
+        max_a = 0.6 * person.area
+        valid_cnts = [c for c in cnts if min_a <= cv2.contourArea(c) <= max_a]
+        if not valid_cnts:
+            return None
+        best_c = max(valid_cnts, key=cv2.contourArea)
+        return self._component_from_contour(best_c, near.shape[:2], d_f, valid, clip_mask=person.mask)
+
+    def _hsv_object(
+        self,
+        blur: np.ndarray,
+        fg: np.ndarray,
+        d_f: Optional[np.ndarray],
+        valid: Optional[np.ndarray],
+    ) -> Optional[_Component]:
+        H, W = fg.shape[:2]
+        hsv = cv2.cvtColor(blur, cv2.COLOR_BGR2HSV)
+        lo, hi = self.hsv_range
+        hsv_mask = cv2.bitwise_and(cv2.inRange(hsv, lo, hi), fg)
+        hsv_mask = cv2.morphologyEx(hsv_mask, cv2.MORPH_OPEN, self._kern_open)
+        hsv_mask = cv2.morphologyEx(hsv_mask, cv2.MORPH_CLOSE, self._kern_close_small)
+        cnts, _ = cv2.findContours(hsv_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        min_a = 0.3 * self.min_area_frac * float(H * W)
+        valid_cnts = [c for c in cnts if cv2.contourArea(c) >= min_a]
+        if not valid_cnts:
+            return None
+        best_c = max(valid_cnts, key=cv2.contourArea)
+        return self._component_from_contour(best_c, (H, W), d_f, valid)
+
+    def _separate_object(self, comps: List[_Component], person: Optional[_Component]) -> Optional[_Component]:
+        candidates: List[_Component] = []
+        for comp in comps:
+            if comp is person:
+                continue
+            _, _, w, h = comp.bbox
+            if self.has_depth and comp.z_cm is not None:
+                size_cm = float(max(w, h)) * comp.z_cm / float(self.focal_px)
+                if not (3.0 <= size_cm <= 120.0):
+                    continue
+            elif person is not None and comp.area > 0.6 * person.area:
+                continue
+            candidates.append(comp)
+        return max(candidates, key=lambda c: c.area) if candidates else None
+
+    @staticmethod
+    def _entity_from_component(
+        label: str, comp: _Component, mask: Optional[np.ndarray] = None
+    ) -> TrackedEntity:
+        use_mask = mask if mask is not None else comp.mask
+        x, y, w, h = cv2.boundingRect(use_mask) if mask is not None else comp.bbox
+        M = cv2.moments(use_mask, binaryImage=True)
+        if M["m00"] > 1e-5:
+            cx = float(M["m10"] / M["m00"])
+            cy = float(M["m01"] / M["m00"])
+        else:
+            cx = x + 0.5 * w
+            cy = y + 0.5 * h
+        (_, _), (rw, rh), _ = cv2.minAreaRect(comp.contour)
+        rot_w = float(min(rw, rh)) if rw > 0 and rh > 0 else float(w)
+        rot_h = float(max(rw, rh)) if rw > 0 and rh > 0 else float(h)
+        return TrackedEntity(
+            label=label,
+            bbox=(x, y, w, h),
+            centroid_px=(cx, cy),
+            mask=use_mask,
+            contour=comp.contour,
+            rotated_size_px=(rot_w, rot_h),
+            source="auto",
+        )
+
+    def _stabilize(self, key: str, entity: Optional[TrackedEntity]) -> Optional[TrackedEntity]:
+        prev = self._track[key]
+        if entity is None:
+            if prev is not None and prev["misses"] < self.hold_frames:
+                prev["misses"] += 1
+                return prev["entity"]
+            self._track[key] = None
+            return None
+
+        if entity.source == "manual":
+            self._track[key] = {
+                "entity": entity,
+                "bbox": tuple(float(v) for v in entity.bbox),
+                "misses": 0,
+            }
+            return entity
+
+        new_bbox = tuple(float(v) for v in entity.bbox)
+        if prev is not None and prev["entity"].source != "manual" and bbox_iou(prev["bbox"], new_bbox) > 0.2:
+            sm_bbox = tuple(0.55 * n + 0.45 * o for n, o in zip(new_bbox, prev["bbox"]))
+        else:
+            sm_bbox = new_bbox
+        rounded = (int(round(sm_bbox[0])), int(round(sm_bbox[1])), int(round(sm_bbox[2])), int(round(sm_bbox[3])))
+        stabilized = replace(entity, bbox=rounded)
+        self._track[key] = {"entity": stabilized, "bbox": sm_bbox, "misses": 0}
+        return stabilized
+
+    def detect(
+        self, frame_bgr: np.ndarray, disp_px: Optional[np.ndarray] = None
+    ) -> Tuple[Optional[TrackedEntity], Optional[TrackedEntity], np.ndarray]:
+        shape_hw = frame_bgr.shape[:2]
+        if self.capturing_background:
+            self._accumulate_background(frame_bgr, disp_px)
+            return None, None, np.zeros_like(frame_bgr)
+
         person_entity: Optional[TrackedEntity] = None
+        obj_entity: Optional[TrackedEntity] = None
 
-        manual_obj_box = self.obj_roi_tracker.update(rect_left_bgr)
-        if manual_obj_box is not None:
-            obj_entity = self._entity_from_bbox("OBJEK", manual_obj_box, shape_hw)
-
-        manual_person_box = self.person_roi_tracker.update(rect_left_bgr)
+        manual_person_box = self.person_roi_tracker.update(frame_bgr)
         if manual_person_box is not None:
-            person_entity = self._entity_from_bbox("MAHASISWA", manual_person_box, shape_hw)
+            person_entity = self._entity_from_bbox("MAHASISWA [MANUAL]", manual_person_box, shape_hw, source="manual")
 
-        # Pisahkan objek via HSV lebih dulu agar tetap terdeteksi mandiri saat dipegang di depan baju mahasiswa.
-        if obj_entity is None and self.use_hsv_object:
-            hsv = cv2.cvtColor(blur, cv2.COLOR_BGR2HSV)
-            lo, hi = self.hsv_range
-            hsv_mask = cv2.inRange(hsv, lo, hi)
-            if self.bg_bgr is not None:
-                hsv_mask = cv2.bitwise_and(hsv_mask, fg_mask)
-            hsv_mask = cv2.morphologyEx(hsv_mask, cv2.MORPH_OPEN, self._kern_open)
-            hsv_mask = cv2.morphologyEx(hsv_mask, cv2.MORPH_CLOSE, self._kern_close)
-            cnts_obj, _ = cv2.findContours(hsv_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-            valid_obj = [c for c in cnts_obj if cv2.contourArea(c) >= self.min_area_px]
-            if valid_obj:
-                best_obj_cnt = max(valid_obj, key=cv2.contourArea)
-                obj_entity = self._entity_from_contour("OBJEK", best_obj_cnt, shape_hw)
+        manual_obj_box = self.obj_roi_tracker.update(frame_bgr)
+        if manual_obj_box is not None:
+            obj_entity = self._entity_from_bbox("OBJEK [MANUAL]", manual_obj_box, shape_hw, source="manual")
 
-        # Kurangi mask objek dari foreground mask supaya siluet mahasiswa tidak menyatu dengan objek yang dipegang.
-        fg_for_person = fg_mask.copy()
-        if obj_entity is not None and obj_entity.mask is not None:
-            obj_dil = cv2.dilate(obj_entity.mask, self._kern_dilate, iterations=1)
-            fg_for_person = cv2.bitwise_and(fg_for_person, cv2.bitwise_not(obj_dil))
+        if not self.bg_ready:
+            if person_entity is None and obj_entity is None:
+                self.bg_status = "Background belum ada: tekan [B] lalu kosongkan area kamera"
+            else:
+                self.bg_status = ""
+            return (
+                self._stabilize("person", person_entity),
+                self._stabilize("obj", obj_entity),
+                np.zeros_like(frame_bgr),
+            )
 
-        cnts_fg, _ = cv2.findContours(fg_for_person, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        valid_fg = [c for c in cnts_fg if cv2.contourArea(c) >= self.min_area_px]
+        self.bg_status = ""
+        blur = cv2.GaussianBlur(frame_bgr, (5, 5), 0)
+        fg = self._color_foreground(blur)
 
-        if person_entity is None and valid_fg:
-            best_person_cnt = None
-            best_score = -1.0
-            for c in valid_fg:
-                area = cv2.contourArea(c)
-                x, y, w, h = cv2.boundingRect(c)
-                top_h = max(1, int(0.45 * h))
-                skin_pixels = int(np.count_nonzero(skin_mask[y : y + top_h, x : x + w]))
-                skin_ratio = skin_pixels / float(max(w * top_h, 1))
-                aspect_bonus = 1.35 if (h / float(max(w, 1))) >= 1.1 else 1.0
-                score = area * aspect_bonus * (1.0 + 3.5 * min(skin_ratio, 0.35))
-                if score > best_score:
-                    best_score = score
-                    best_person_cnt = c
+        d_f: Optional[np.ndarray] = None
+        valid: Optional[np.ndarray] = None
+        if disp_px is not None and self.has_depth:
+            d_f = cv2.medianBlur(disp_px.astype(np.float32), 5)
+            valid = d_f > self.min_disparity_px
+            if self.bg_disp is not None:
+                bg_valid = self.bg_disp > self.min_disparity_px
+                tol = np.maximum(1.5, 0.06 * self.bg_disp)
+                # Hapus area latar yang kedalaman stereonya tidak berubah dan pulihkan objek gelap yang lebih dekat.
+                fg[valid & bg_valid & (np.abs(d_f - self.bg_disp) <= tol)] = 0
+                fg[valid & bg_valid & (d_f > self.bg_disp + tol)] = 255
 
-            if best_person_cnt is not None:
-                person_entity = self._entity_from_contour("MAHASISWA", best_person_cnt, shape_hw)
-                valid_fg = [c for c in valid_fg if c is not best_person_cnt]
+        fg = cv2.morphologyEx(fg, cv2.MORPH_OPEN, self._kern_open)
+        fg = cv2.morphologyEx(fg, cv2.MORPH_CLOSE, self._kern_close)
 
-        # Kontur sisa terbesar dipakai sebagai objek apabila target tidak memiliki warna HSV mencolok.
-        if obj_entity is None and valid_fg:
-            fallback_cnt = max(valid_fg, key=cv2.contourArea)
-            obj_entity = self._entity_from_contour("OBJEK", fallback_cnt, shape_hw)
+        comps = self._build_components(fg, d_f, valid)
+        person_comp = self._pick_person(comps, shape_hw[0], shape_hw[1]) if person_entity is None else None
 
-        debug_mask = cv2.cvtColor((fg_mask // 3), cv2.COLOR_GRAY2BGR)
+        obj_comp: Optional[_Component] = None
+        if obj_entity is None:
+            if self.use_hsv_object:
+                obj_comp = self._hsv_object(blur, fg, d_f, valid)
+            if obj_comp is None and person_comp is not None:
+                obj_comp = self._held_object(person_comp, d_f, valid)
+            if obj_comp is None:
+                obj_comp = self._separate_object(comps, person_comp)
+
+        if obj_entity is None and obj_comp is not None:
+            obj_entity = self._entity_from_component("OBJEK", obj_comp)
+
+        if person_entity is None and person_comp is not None:
+            person_mask = person_comp.mask
+            if obj_entity is not None and obj_entity.mask is not None:
+                obj_dil = cv2.dilate(obj_entity.mask, self._kern_dilate, iterations=1)
+                trimmed = cv2.bitwise_and(person_mask, cv2.bitwise_not(obj_dil))
+                if cv2.countNonZero(trimmed) >= 100:
+                    person_mask = trimmed
+            person_entity = self._entity_from_component("MAHASISWA", person_comp, mask=person_mask)
+
+        person_entity = self._stabilize("person", person_entity)
+        obj_entity = self._stabilize("obj", obj_entity)
+
+        debug_mask = cv2.cvtColor((fg // 3), cv2.COLOR_GRAY2BGR)
         if person_entity is not None and person_entity.mask is not None:
             person_col = np.zeros_like(debug_mask)
             person_col[:] = (255, 165, 50)
