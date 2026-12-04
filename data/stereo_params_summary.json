@@ -1,19 +1,19 @@
 {
   "image_width": 640,
   "image_height": 480,
-  "focal_px_rectified": 496.831,
-  "baseline_cm": 14.6022,
+  "focal_px_rectified": 589.328,
+  "baseline_cm": 13.3526,
   "principal_point_px": [
-    9.09,
-    215.59
+    189.41,
+    230.18
   ],
-  "rms_left_px": 0.1981,
-  "rms_right_px": 0.1901,
-  "rms_stereo_px": 0.7494,
-  "square_size_cm": 2.4,
+  "rms_left_px": 0.46,
+  "rms_right_px": 0.4115,
+  "rms_stereo_px": 1.1492,
+  "square_size_cm": 2.5,
   "translation_vector_cm": [
-    -13.5141,
-    1.974,
-    -5.1668
+    -13.0101,
+    1.5597,
+    -2.5684
   ]
 }
