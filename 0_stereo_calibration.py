@@ -29,7 +29,8 @@ def find_corners_subpix(
 
     if found and corners is not None:
         # Sesuaikan jendela cornerSubPix agar tidak lebih besar dari ukuran kotak papan catur di gambar.
-        step = float(np.linalg.norm(corners[1, 0] - corners[0, 0]))
+        pts = np.asarray(corners).reshape(-1, 2)
+        step = float(np.linalg.norm(pts[1] - pts[0]))
         win = max(3, min(7, int(step * 0.35)))
         criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 40, 1e-3)
         corners = cv2.cornerSubPix(gray, corners, (win, win), (-1, -1), criteria)
@@ -274,7 +275,10 @@ def run_interactive_capture(args: argparse.Namespace) -> None:
             both_ok = ok_l and ok_r and c_l is not None and c_r is not None
             if both_ok and not order_checked:
                 order_checked = True
-                disp_mean = float(np.mean(c_l[:, 0, 0]) - np.mean(c_r[:, 0, 0]))
+                disp_mean = float(
+                    np.mean(np.asarray(c_l).reshape(-1, 2)[:, 0])
+                    - np.mean(np.asarray(c_r).reshape(-1, 2)[:, 0])
+                )
                 if disp_mean < -3.0:
                     stream.swap()
                     frame_l, frame_r = frame_r, frame_l
