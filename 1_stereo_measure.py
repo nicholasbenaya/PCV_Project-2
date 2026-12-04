@@ -7,6 +7,7 @@ import cv2
 import numpy as np
 
 from core.calibration_io import load_stereo_calibration
+from core.camera_order import ensure_camera_order, resolve_stereo_indices
 from core.camera_stream import FPSMeter, StereoVideoStream, parse_source
 from core.detector import ClassicalSceneDetector, HSV_OBJECT_PRESETS
 from core.hud_renderer import (
@@ -29,7 +30,12 @@ def resolve_inputs(args: argparse.Namespace) -> Tuple[str, str, Optional[Path]]:
         bg_path = syn_dir / "bg_left.png"
         return str(syn_dir / "video_left.mp4"), str(syn_dir / "video_right.mp4"), bg_path
     bg_candidate = Path(args.bg_left) if args.bg_left else None
-    return args.left, args.right, bg_candidate
+    if args.mode == "live":
+        left_in, right_in = resolve_stereo_indices(args.left, args.right)
+    else:
+        left_in = args.left if args.left is not None else "1"
+        right_in = args.right if args.right is not None else "2"
+    return left_in, right_in, bg_candidate
 
 
 def find_matching_bg_right(bg_left_path: Path) -> Optional[Path]:
@@ -46,9 +52,10 @@ def main() -> None:
         description="1 & 2. Pengukuran Jarak/Tinggi/Lebar Objek & Mahasiswa dengan Stereo Kamera + FPS."
     )
     parser.add_argument("--mode", choices=["live", "video", "synthetic"], default="live", help="Mode sumber input")
-    parser.add_argument("--left", default="1", help="Indeks kamera atau path video kiri (default: 1)")
-    parser.add_argument("--right", default="2", help="Indeks kamera atau path video kanan (default: 2)")
+    parser.add_argument("--left", default=None, help="Indeks kamera atau path video kiri (default: otomatis/tersimpan)")
+    parser.add_argument("--right", default=None, help="Indeks kamera atau path video kanan (default: otomatis/tersimpan)")
     parser.add_argument("--sbs", default=None, help="Indeks/file video stereo side-by-side tunggal")
+    parser.add_argument("--no-auto-order", action="store_true", help="Matikan pengecekan urutan kamera kiri/kanan otomatis")
     parser.add_argument("--bg-left", default=None, help="Path foto background kosong kamera kiri (opsional)")
     parser.add_argument("--calib", type=Path, default=Path("data/stereo_params.npz"), help="File parameter kalibrasi")
     parser.add_argument(
@@ -59,7 +66,7 @@ def main() -> None:
     )
     parser.add_argument("--matcher", choices=["sgbm", "bm"], default="sgbm", help="Algoritma stereo matching")
     parser.add_argument("--max-range-cm", type=float, default=800.0, help="Batas jarak maksimum valid (cm)")
-    parser.add_argument("--bg-delay", type=float, default=3.0, help="Jeda hitung mundur sebelum rekam background (detik)")
+    parser.add_argument("--bg-delay", type=float, default=5.0, help="Jeda hitung mundur sebelum rekam background (detik)")
     parser.add_argument("--headless", action="store_true", help="Jalankan tanpa GUI dan simpan hasil ke folder results/")
     parser.add_argument("--max-frames", type=int, default=90, help="Batas frame pada mode headless")
     parser.add_argument(
@@ -86,11 +93,18 @@ def main() -> None:
         raise RuntimeError("Stream stereo gagal dibuka. Cek argumen --left dan --right.")
 
     engine = StereoDepthEngine(calib, matcher_type=args.matcher, max_range_cm=args.max_range_cm)
+    rect_warning = ""
+    if args.mode == "live" and not args.no_auto_order:
+        _, best_dy = ensure_camera_order(stream, engine)
+        if best_dy > 3.0:
+            rect_warning = f"Kalibrasi tidak cocok dengan posisi kamera (dy {best_dy:.0f} px): kalibrasi ulang"
+
     detector = ClassicalSceneDetector(
         color_preset=args.color,
         focal_px=calib.focal_px,
         baseline_cm=calib.baseline_cm,
         max_range_cm=args.max_range_cm,
+        load_saved_color=(args.mode != "synthetic"),
     )
     fps_meter = FPSMeter()
 
@@ -117,7 +131,7 @@ def main() -> None:
         if args.mode == "video":
             print("[INFO] Tanpa --bg-left: 20 frame awal video direkam sebagai background (pastikan frame awal kosong).")
         elif args.mode == "live" and not args.headless:
-            print(f"[INFO] Kosongkan area kamera selama {delay:.1f} detik untuk merekam background otomatis.")
+            print(f"[INFO] Kosongkan area kamera dan menjauh > 1 m selama {delay:.1f} detik untuk merekam background otomatis.")
 
     ruler_pts: List[Tuple[int, int]] = []
     pick_hsv_next_click = False
@@ -198,6 +212,8 @@ def main() -> None:
 
             if detector.bg_status:
                 draw_label_box(vis_left, [detector.bg_status], (16, 56), (0, 200, 255))
+            if rect_warning:
+                draw_label_box(vis_left, [rect_warning], (16, vis_left.shape[0] - 40), (40, 40, 255))
 
             disp_vis = engine.colorize_disparity(disp_px)
             pip_w, pip_h = 160, 120

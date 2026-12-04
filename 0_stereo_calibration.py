@@ -7,6 +7,7 @@ import cv2
 import numpy as np
 
 from core.calibration_io import StereoCalibrationData, save_stereo_calibration
+from core.camera_order import resolve_stereo_indices, save_camera_order
 from core.camera_stream import FPSMeter, StereoVideoStream, parse_source
 
 
@@ -224,9 +225,10 @@ def render_epipolar_verification(
 
 def run_interactive_capture(args: argparse.Namespace) -> None:
     sbs_src = parse_source(args.sbs) if args.sbs is not None else None
+    left_in, right_in = resolve_stereo_indices(args.left, args.right)
     stream = StereoVideoStream(
-        left_src=parse_source(args.left),
-        right_src=parse_source(args.right),
+        left_src=parse_source(left_in),
+        right_src=parse_source(right_in),
         sbs_src=sbs_src,
         width=args.width,
         height=args.height,
@@ -248,6 +250,7 @@ def run_interactive_capture(args: argparse.Namespace) -> None:
     frame_tick = 0
     ok_l, ok_r = False, False
     c_l, c_r = None, None
+    order_checked = False
 
     print("Kontrol Kalibrasi Live: [SPASI] Ambil Foto | [A] Toggle Auto-Capture 2s | [C] Kalibrasi Sekarang | [Q] Keluar")
     try:
@@ -268,6 +271,22 @@ def run_interactive_capture(args: argparse.Namespace) -> None:
                 else:
                     ok_r, c_r = False, None
 
+            both_ok = ok_l and ok_r and c_l is not None and c_r is not None
+            if both_ok and not order_checked:
+                order_checked = True
+                disp_mean = float(np.mean(c_l[:, 0, 0]) - np.mean(c_r[:, 0, 0]))
+                if disp_mean < -3.0:
+                    stream.swap()
+                    frame_l, frame_r = frame_r, frame_l
+                    ok_l, ok_r = ok_r, ok_l
+                    c_l, c_r = c_r, c_l
+                    print(
+                        f"[INFO] Urutan kamera tertukar, otomatis ditukar: "
+                        f"kiri={stream.left_src}, kanan={stream.right_src} (dx papan={disp_mean:.1f} px)"
+                    )
+                if isinstance(stream.left_src, int) and isinstance(stream.right_src, int):
+                    save_camera_order(stream.left_src, stream.right_src)
+
             vis_l = frame_l.copy()
             vis_r = frame_r.copy()
             if ok_l:
@@ -275,7 +294,6 @@ def run_interactive_capture(args: argparse.Namespace) -> None:
             if ok_r:
                 cv2.drawChessboardCorners(vis_r, pattern_size, c_r, ok_r)
 
-            both_ok = ok_l and ok_r
             now = time.perf_counter()
             if auto_capture and both_ok and (now - last_auto_time >= 2.0):
                 cv2.imwrite(str(left_dir / f"pair_{pair_idx:02d}.png"), frame_l)
@@ -336,8 +354,8 @@ def run_interactive_capture(args: argparse.Namespace) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description="0. Kalibrasi Stereo Kamera dengan Papan Catur.")
     parser.add_argument("--mode", choices=["live", "folder", "synthetic"], default="live", help="Sumber citra kalibrasi")
-    parser.add_argument("--left", default="1", help="Indeks/URL kamera kiri untuk mode live (default: 1)")
-    parser.add_argument("--right", default="2", help="Indeks/URL kamera kanan untuk mode live (default: 2)")
+    parser.add_argument("--left", default=None, help="Indeks/URL kamera kiri untuk mode live (default: otomatis/tersimpan)")
+    parser.add_argument("--right", default=None, help="Indeks/URL kamera kanan untuk mode live (default: otomatis/tersimpan)")
     parser.add_argument("--sbs", default=None, help="Indeks kamera stereo side-by-side tunggal")
     parser.add_argument("--width", type=int, default=640, help="Lebar resolusi kamera")
     parser.add_argument("--height", type=int, default=480, help="Tinggi resolusi kamera")

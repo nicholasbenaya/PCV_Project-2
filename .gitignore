@@ -9,6 +9,7 @@ Thumbs.db
 data/raw_captures/
 data/recorded/
 data/object_color.json
+data/camera_order.json
 data/synthetic/*.mp4
 data/synthetic/*.png
 data/synthetic/calib_left/

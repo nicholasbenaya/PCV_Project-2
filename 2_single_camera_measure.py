@@ -7,6 +7,7 @@ import cv2
 import numpy as np
 
 from core.calibration_io import load_stereo_calibration
+from core.camera_order import load_camera_order
 from core.camera_stream import FPSMeter, open_capture, parse_source
 from core.detector import ClassicalSceneDetector, HSV_OBJECT_PRESETS
 from core.hud_renderer import draw_entity_measurement, draw_label_box, draw_pair_distance, draw_top_bar
@@ -18,7 +19,7 @@ def main() -> None:
         description="2 & 3. Pengukuran Jarak & Dimensi dengan Single Kamera (Monokular) + FPS."
     )
     parser.add_argument("--mode", choices=["live", "video", "synthetic"], default="live", help="Mode sumber video")
-    parser.add_argument("--source", default="1", help="Indeks kamera tunggal atau path file video (default: 1)")
+    parser.add_argument("--source", default=None, help="Indeks kamera tunggal atau path file video (default: kamera kiri tersimpan)")
     parser.add_argument("--bg", default=None, help="Path foto background kosong kamera tunggal (opsional)")
     parser.add_argument("--calib", type=Path, default=Path("data/stereo_params.npz"), help="File intrinsik kamera")
     parser.add_argument(
@@ -39,7 +40,7 @@ def main() -> None:
         default=None,
         help="Preset warna objek opsional (default: warna [K] tersimpan atau deteksi kontur)",
     )
-    parser.add_argument("--bg-delay", type=float, default=3.0, help="Jeda hitung mundur sebelum rekam background (detik)")
+    parser.add_argument("--bg-delay", type=float, default=5.0, help="Jeda hitung mundur sebelum rekam background (detik)")
     parser.add_argument("--headless", action="store_true", help="Jalankan tanpa GUI")
     parser.add_argument("--max-frames", type=int, default=90, help="Batas frame pada mode headless")
     parser.add_argument(
@@ -59,8 +60,16 @@ def main() -> None:
             generate_synthetic_dataset(syn_dir)
         src = str(syn_dir / "video_left.mp4")
         bg_path = syn_dir / "bg_left.png"
+    elif args.mode == "live":
+        if args.source is None:
+            saved = load_camera_order()
+            src = str(saved[0]) if saved is not None else "1"
+            print(f"[INFO] Single kamera memakai indeks {src} (kamera kiri tersimpan)")
+        else:
+            src = args.source
+        bg_path = Path(args.bg) if args.bg else None
     else:
-        src = args.source
+        src = args.source if args.source is not None else "1"
         bg_path = Path(args.bg) if args.bg else None
 
     cap = open_capture(parse_source(src), calib.image_size[0], calib.image_size[1])
@@ -72,7 +81,10 @@ def main() -> None:
         ref_object_width_cm=args.ref_width_cm,
         ref_person_height_cm=args.ref_person_height_cm,
     )
-    detector = ClassicalSceneDetector(color_preset=args.color)
+    detector = ClassicalSceneDetector(
+        color_preset=args.color,
+        load_saved_color=(args.mode != "synthetic"),
+    )
     fps_meter = FPSMeter()
 
     bg_loaded = False
@@ -88,7 +100,7 @@ def main() -> None:
         if args.mode == "video":
             print("[INFO] Tanpa --bg: 20 frame awal video direkam sebagai background (pastikan frame awal kosong).")
         elif args.mode == "live" and not args.headless:
-            print(f"[INFO] Kosongkan area kamera selama {delay:.1f} detik untuk merekam background otomatis.")
+            print(f"[INFO] Kosongkan area kamera dan menjauh > 1 m selama {delay:.1f} detik untuk merekam background otomatis.")
 
     pick_hsv_next_click = False
     latest_undist: Optional[np.ndarray] = None

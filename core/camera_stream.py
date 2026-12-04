@@ -49,6 +49,7 @@ class StereoVideoStream:
         self.left_src = left_src
         self.right_src = right_src
         self.sbs_src = sbs_src
+        self._swap_sbs = False
 
         if self.sbs_mode:
             self.cap_sbs = open_capture(sbs_src, width * 2, height)
@@ -89,6 +90,8 @@ class StereoVideoStream:
             mid = w // 2
             left = cv2.resize(frame[:, :mid], (self.width, self.height))
             right = cv2.resize(frame[:, mid:], (self.width, self.height))
+            if self._swap_sbs:
+                return True, right, left
             return True, left, right
 
         # grab() both cameras first so retrieval timestamps stay tightly synchronized.
@@ -113,6 +116,13 @@ class StereoVideoStream:
         if (right.shape[1], right.shape[0]) != (self.width, self.height):
             right = cv2.resize(right, (self.width, self.height))
         return True, left, right
+
+    def swap(self) -> None:
+        if self.sbs_mode:
+            self._swap_sbs = not self._swap_sbs
+            return
+        self.cap_left, self.cap_right = self.cap_right, self.cap_left
+        self.left_src, self.right_src = self.right_src, self.left_src
 
     def release(self) -> None:
         for cap in (self.cap_sbs, self.cap_left, self.cap_right):

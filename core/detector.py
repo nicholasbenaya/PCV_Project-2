@@ -195,6 +195,7 @@ class ClassicalSceneDetector:
         max_range_cm: float = 800.0,
         held_gap_cm: float = 15.0,
         hold_frames: int = 8,
+        load_saved_color: bool = True,
     ) -> None:
         self.min_area_frac = min_area_frac
         self.focal_px = focal_px
@@ -210,14 +211,18 @@ class ClassicalSceneDetector:
         self._bg_disps: List[np.ndarray] = []
         self._bg_target = 0
         self._bg_start_time = 0.0
+        self._bg_prev_small: Optional[np.ndarray] = None
 
         if color_preset in HSV_OBJECT_PRESETS:
             self.hsv_range: HsvRange = HSV_OBJECT_PRESETS[color_preset]
             self.use_hsv_object = True
-        else:
+        elif load_saved_color:
             saved = load_object_color()
             self.hsv_range = saved if saved is not None else HSV_OBJECT_PRESETS["hijau"]
             self.use_hsv_object = saved is not None
+        else:
+            self.hsv_range = HSV_OBJECT_PRESETS["hijau"]
+            self.use_hsv_object = False
 
         self.obj_roi_tracker = MedianFlowBoxTracker()
         self.person_roi_tracker = MedianFlowBoxTracker()
@@ -251,6 +256,7 @@ class ClassicalSceneDetector:
         self._bg_disps.clear()
         self._bg_target = max(1, int(num_frames))
         self._bg_start_time = time.perf_counter() + max(0.0, float(delay_sec))
+        self._bg_prev_small = None
         if delay_sec > 0.0:
             self.bg_status = f"Kosongkan area kamera: background direkam dalam {delay_sec:.1f} s"
         else:
@@ -258,6 +264,32 @@ class ClassicalSceneDetector:
 
     def _accumulate_background(self, frame: np.ndarray, disp: Optional[np.ndarray]) -> None:
         now = time.perf_counter()
+        small_gray = cv2.resize(
+            cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (160, 120), interpolation=cv2.INTER_AREA
+        )
+        moving = False
+        if self._bg_prev_small is not None:
+            diff = cv2.absdiff(small_gray, self._bg_prev_small)
+            moving = float(np.mean(diff > 15)) > 0.01
+        self._bg_prev_small = small_gray
+
+        too_near = False
+        if disp is not None and self.has_depth:
+            z_est = (float(self.focal_px) * float(self.baseline_cm)) / np.maximum(disp, 1e-3)
+            near_frac = float(np.mean((disp > self.min_disparity_px) & (z_est < 100.0)))
+            too_near = near_frac > 0.08
+
+        if moving or too_near:
+            self._bg_frames.clear()
+            self._bg_disps.clear()
+            self._bg_start_time = max(self._bg_start_time, now + 1.0)
+            self.bg_status = (
+                "Ada objek terlalu dekat kamera (<1 m): menjauh dulu"
+                if too_near
+                else "Menjauh dari kamera / tunggu diam: background ditunda"
+            )
+            return
+
         if now < self._bg_start_time:
             remaining = max(0.0, self._bg_start_time - now)
             self.bg_status = f"Kosongkan area kamera: background direkam dalam {remaining:.1f} s"
@@ -617,6 +649,12 @@ class ClassicalSceneDetector:
                 # Hapus area latar yang kedalaman stereonya tidak berubah dan pulihkan objek gelap yang lebih dekat.
                 fg[valid & bg_valid & (np.abs(d_f - self.bg_disp) <= tol)] = 0
                 fg[valid & bg_valid & (d_f > self.bg_disp + tol)] = 255
+                farther = (valid & bg_valid & (d_f < self.bg_disp - tol)).astype(np.uint8) * 255
+                farther = cv2.morphologyEx(farther, cv2.MORPH_OPEN, self._kern_open) > 0
+                # Area latar yang dulu tertutup badan saat rekam background diperbarui agar tidak jadi bayangan hantu.
+                fg[farther] = 0
+                self.bg_bgr[farther] = blur[farther]
+                self.bg_disp[farther] = d_f[farther]
 
         fg = cv2.morphologyEx(fg, cv2.MORPH_OPEN, self._kern_open)
         fg = cv2.morphologyEx(fg, cv2.MORPH_CLOSE, self._kern_close)

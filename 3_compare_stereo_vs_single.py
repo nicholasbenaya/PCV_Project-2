@@ -12,6 +12,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 from core.calibration_io import load_stereo_calibration
+from core.camera_order import ensure_camera_order, resolve_stereo_indices
 from core.camera_stream import FPSMeter, StereoVideoStream, parse_source
 from core.detector import ClassicalSceneDetector, HSV_OBJECT_PRESETS, warp_entity
 from core.hud_renderer import draw_entity_measurement, draw_label_box, draw_pair_distance, draw_top_bar
@@ -99,9 +100,10 @@ def main() -> None:
         description="3. Komparasi Langsung Stereo Kamera vs Single Kamera (Akurasi & FPS)."
     )
     parser.add_argument("--mode", choices=["live", "video", "synthetic"], default="synthetic", help="Sumber uji")
-    parser.add_argument("--left", default="1", help="Indeks kamera atau video kiri (default: 1)")
-    parser.add_argument("--right", default="2", help="Indeks kamera atau video kanan (default: 2)")
+    parser.add_argument("--left", default=None, help="Indeks kamera atau video kiri (default: otomatis/tersimpan)")
+    parser.add_argument("--right", default=None, help="Indeks kamera atau video kanan (default: otomatis/tersimpan)")
     parser.add_argument("--sbs", default=None, help="Indeks/video side-by-side")
+    parser.add_argument("--no-auto-order", action="store_true", help="Matikan pengecekan urutan kamera kiri/kanan otomatis")
     parser.add_argument("--bg-left", default=None, help="Foto background kosong kamera kiri")
     parser.add_argument("--calib", type=Path, default=Path("data/stereo_params.npz"), help="File parameter kalibrasi")
     parser.add_argument(
@@ -120,7 +122,7 @@ def main() -> None:
     )
     parser.add_argument("--matcher", choices=["sgbm", "bm"], default="sgbm", help="Algoritma disparitas stereo")
     parser.add_argument("--max-range-cm", type=float, default=800.0, help="Batas jarak maksimum valid (cm)")
-    parser.add_argument("--bg-delay", type=float, default=3.0, help="Jeda hitung mundur sebelum rekam background (detik)")
+    parser.add_argument("--bg-delay", type=float, default=5.0, help="Jeda hitung mundur sebelum rekam background (detik)")
     parser.add_argument("--headless", action="store_true", help="Jalankan evaluasi otomatis tanpa jendela GUI")
     parser.add_argument("--max-frames", type=int, default=90, help="Jumlah frame evaluasi")
     parser.add_argument("--out-dir", type=Path, default=Path("results"), help="Folder keluaran grafik dan CSV")
@@ -143,9 +145,12 @@ def main() -> None:
             gt_raw = json.loads(gt_json_path.read_text(encoding="utf-8"))
             for item in gt_raw.get("frames", []):
                 gt_frames_map[int(item["frame"])] = item
+    elif args.mode == "live":
+        left_in, right_in = resolve_stereo_indices(args.left, args.right)
+        bg_path = Path(args.bg_left) if args.bg_left else None
     else:
-        left_in = args.left
-        right_in = args.right
+        left_in = args.left if args.left is not None else "1"
+        right_in = args.right if args.right is not None else "2"
         bg_path = Path(args.bg_left) if args.bg_left else None
 
     sbs_src = parse_source(args.sbs) if args.sbs is not None else None
@@ -161,6 +166,12 @@ def main() -> None:
         raise RuntimeError("Gagal membuka sumber video/kamera untuk komparasi.")
 
     stereo_engine = StereoDepthEngine(calib, matcher_type=args.matcher, max_range_cm=args.max_range_cm)
+    rect_warning = ""
+    if args.mode == "live" and not args.no_auto_order:
+        _, best_dy = ensure_camera_order(stream, stereo_engine)
+        if best_dy > 3.0:
+            rect_warning = f"Kalibrasi tidak cocok dengan posisi kamera (dy {best_dy:.0f} px): kalibrasi ulang"
+
     mono_engine = MonocularDepthEstimator(calib, ref_object_width_cm=args.ref_width_cm)
 
     stereo_detector = ClassicalSceneDetector(
@@ -168,8 +179,12 @@ def main() -> None:
         focal_px=calib.focal_px,
         baseline_cm=calib.baseline_cm,
         max_range_cm=args.max_range_cm,
+        load_saved_color=(args.mode != "synthetic"),
     )
-    mono_detector = ClassicalSceneDetector(color_preset=args.color)
+    mono_detector = ClassicalSceneDetector(
+        color_preset=args.color,
+        load_saved_color=(args.mode != "synthetic"),
+    )
 
     # Homografi untuk memindahkan kotak dari citra rektifikasi stereo ke citra undistort single kamera.
     rect_to_mono = mono_engine.new_K @ calib.R1.T @ np.linalg.inv(calib.P1[:, :3])
@@ -200,7 +215,7 @@ def main() -> None:
         if args.mode == "video":
             print("[INFO] Tanpa --bg-left: 20 frame awal video direkam sebagai background.")
         elif args.mode == "live" and not args.headless:
-            print(f"[INFO] Kosongkan area kamera selama {delay:.1f} detik untuk merekam background otomatis.")
+            print(f"[INFO] Kosongkan area kamera dan menjauh > 1 m selama {delay:.1f} detik untuk merekam background otomatis.")
 
     stereo_fps = FPSMeter()
     mono_fps = FPSMeter()
@@ -300,6 +315,8 @@ def main() -> None:
             draw_pair_distance(vis_st, st_person, st_obj, st_pair_dist)
             if stereo_detector.bg_status:
                 draw_label_box(vis_st, [stereo_detector.bg_status], (16, 56), (0, 200, 255))
+            if rect_warning:
+                draw_label_box(vis_st, [rect_warning], (16, vis_st.shape[0] - 40), (40, 40, 255))
             rec_tag = f"REC({len(records)})" if recording_analysis else "STANDBY [C]:Rekam"
             draw_top_bar(vis_st, "STEREO KAMERA", st_fps_val, st_ms_val, f"B={calib.baseline_cm:.1f}cm | {rec_tag}")
 

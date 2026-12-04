@@ -127,23 +127,23 @@ python 2_single_camera_measure.py --mode synthetic
 python 3_compare_stereo_vs_single.py --mode synthetic
 ```
 
-### Opsi B: Demo Menggunakan 2 Kamera Fisik (Default: `--left 1 --right 2`, Single: `--source 1`)
+### Opsi B: Demo Menggunakan 2 Kamera Fisik (Urutan Kamera Otomatis)
 
 1. **Persiapan Dudukan Stereo & Papan Catur**
    - Cetak file `assets/chessboard_9x6.png` di kertas A4 dan tempel pada papan atau kardus rata yang kaku.
-   - Pasang 2 webcam sejajar menghadap arah yang sama (misal jarak antar lensa sekitar `10 cm`). Rekatkan agar posisi kedua kamera tidak bergeser lagi setelah kalibrasi.
-   - Secara *default*, skrip stereo memakai `--left 1 --right 2` dan skrip single kamera memakai `--source 1`.
+   - Pasang 2 webcam sejajar menghadap arah yang sama. Rekatkan agar posisi kedua kamera tidak bergeser lagi setelah kalibrasi.
+   - Pada mode *live*, program mengecek urutan kamera kiri/kanan otomatis menggunakan pencocokan fitur ORB epipolar, menukarnya bila indeks Windows bergeser, dan menyimpan hasilnya ke `data/camera_order.json` (gunakan `--no-auto-order` jika ingin menonaktifkannya).
 
 2. **Langkah 0: Jalankan Kalibrasi Stereo Papan Catur**
    ```bash
-   python 0_stereo_calibration.py --mode live --left 1 --right 2 --cols 9 --rows 6 --square-cm 2.4 --expected-baseline-cm 10
+   python 0_stereo_calibration.py --mode live --cols 9 --rows 6 --square-cm 2.5
    ```
-   - Arahkan papan catur agar seluruh sudut terdeteksi di kedua kamera secara bersamaan (indikator berubah hijau `CHESSBOARD LOCKED`).
+   - Arahkan papan catur agar seluruh sudut terdeteksi di kedua kamera secara bersamaan (indikator berubah hijau `CHESSBOARD LOCKED`). Pada deteksi pertama, urutan kamera kiri/kanan juga diverifikasi otomatis.
    - Tekan `[SPASI]` (atau `[A]` untuk *auto-capture* tiap 2 detik) sambil memvariasikan jarak dan kemiringan papan hingga terkumpul 15 sampai 25 pasang foto.
    - Tekan `[C]` untuk menghitung matriks kalibrasi dan menyimpan `data/stereo_params.npz` beserta `data/stereo_params_summary.json`. Tekan `[Q]` untuk menutup.
 
 3. **Perbaiki Skala (Baseline)**
-   Semua pengukuran jarak dan ukuran (`cm`) berbanding lurus dengan ukuran kotak papan catur (`--square-cm`). Jika hasil jarak atau `baseline_cm` di `data/stereo_params_summary.json` tidak sesuai jarak fisik antar lensa (misalnya lensa aslinya terpisah `10 cm`, tetapi kalibrasi membaca `13.35 cm`), perbaiki skala tanpa perlu memotret ulang:
+   Semua pengukuran jarak dan ukuran (`cm`) berbanding lurus dengan ukuran kotak papan catur (`--square-cm`). Jika hasil jarak atau `baseline_cm` di `data/stereo_params_summary.json` tidak sesuai jarak fisik antar lensa, perbaiki skala tanpa perlu memotret ulang:
    - Ukur bentang panjang **8 kotak sekaligus** pada papan catur dengan penggaris (dalam `cm`), lalu bagi `8` untuk memperoleh nilai `--square-cm` yang presisi.
    - Hitung ulang parameter kalibrasi dari foto yang sudah tersimpan:
      ```bash
@@ -154,17 +154,17 @@ python 3_compare_stereo_vs_single.py --mode synthetic
 4. **Cara Kerja Deteksi Otomatis & Langkah 1 & 2: Pengukuran Video Stereo + FPS**
    - Jalankan program stereo:
      ```bash
-     python 1_stereo_measure.py --mode live --left 1 --right 2
+     python 1_stereo_measure.py --mode live
      ```
-   - Pada awal mode *live*, program menghitung mundur **3 detik** lalu merekam **20 frame background median** beserta peta disparitas latar secara otomatis. Pastikan area kamera kosong selama hitung mundur, lalu masuk ke frame membawa objek setelah status perekaman selesai.
-   - Validasi kedalaman stereo membuang perubahan bayangan/cahaya lantai pada kedalaman latar, memulihkan pakaian gelap yang lebih dekat daripada latar, mengenali **Mahasiswa** (tinggi metrik $\ge 45\text{ cm}$), dan mendeteksi **Objek** dengan prioritas: ROI manual (`[O]`) > warna HSV tersimpan (`[K]`) > objek dipegang di depan badan ($\ge 15\text{ cm}$ lebih dekat) > komponen terpisah ($3\text{ s/d }120\text{ cm}$).
+   - Pada awal mode *live*, program menghitung mundur **5 detik** (`--bg-delay`) lalu merekam **20 frame background median** beserta peta disparitas latar secara otomatis. Menjauh lebih dari 1 m dari kamera dan tetap diam saat hitung mundur agar background terekam bersih (perekaman otomatis ditunda bila masih ada gerakan atau objek `< 1 m`).
+   - Validasi kedalaman stereo membuang perubahan bayangan/cahaya lantai pada kedalaman latar, memperbaiki area "hantu" bila sebelumnya sempat tertutup badan melalui perbandingan kedalaman, memulihkan pakaian gelap yang lebih dekat daripada latar, mengenali **Mahasiswa** (tinggi metrik $\ge 45\text{ cm}$), dan mendeteksi **Objek** dengan prioritas: ROI manual (`[O]`) > warna HSV tersimpan (`[K]`) > objek dipegang di depan badan ($\ge 15\text{ cm}$ lebih dekat) > komponen terpisah ($3\text{ s/d }120\text{ cm}$).
    - Untuk memakai video rekaman sebagai cadangan:
      ```bash
-     python tools/record_stereo_video.py --left 1 --right 2 --out-dir data/recorded
+     python tools/record_stereo_video.py --out-dir data/recorded
      python 1_stereo_measure.py --mode video --left data/recorded/video_left.mp4 --right data/recorded/video_right.mp4 --bg-left data/recorded/bg_left.png
      ```
    - **Kontrol `1_stereo_measure.py`**:
-     - `[B]`: Rekam ulang background (jeda 3 detik + 20 frame median).
+     - `[B]`: Rekam ulang background (jeda 5 detik, menjauh > 1 m dan diam + 20 frame median).
      - `[K]`: Klik kiri objek pada panel kiri untuk mengunci dan menyimpan warna HSV objek ke `data/object_color.json` (otomatis dipakai di program 1, 2, dan 3).
      - `[X]`: Hapus warna objek tersimpan agar kembali ke deteksi kedalaman/komponen terpisah.
      - `[O]` / `[M]`: Cadangan manual pilih kotak ROI **Objek** / **Mahasiswa** (dilacak *Lucas-Kanade Optical Flow*).
@@ -175,14 +175,14 @@ python 3_compare_stereo_vs_single.py --mode synthetic
 
 5. **Langkah 2 & 3 (Single Kamera Mandiri): `2_single_camera_measure.py`**
    ```bash
-   python 2_single_camera_measure.py --mode live --source 1 --ref-width-cm 18.0 --ref-person-height-cm 170.0
+   python 2_single_camera_measure.py --mode live --ref-width-cm 18.0 --ref-person-height-cm 170.0
    ```
-   - Mengukur jarak dan ukuran menggunakan kamera kiri saja (*Triangle Similarity*). Sama-sama merekam background otomatis 3 detik di awal dan memakai warna `[K]` tersimpan.
+   - Mengukur jarak dan ukuran menggunakan kamera kiri tersimpan (`data/camera_order.json`, atau `--source` manual) dengan metode *Triangle Similarity*. Sama-sama merekam background otomatis 5 detik di awal dan memakai warna `[K]` tersimpan.
    - **Kontrol `2_single_camera_measure.py`**: `[B]` rekam ulang background, `[K]` simpan warna objek, `[X]` hapus warna objek, `[O]`/`[M]`/`[R]` ROI manual cadangan, `[+]`/`[-]` ubah asumsi `W_ref`, `[S]`/`[C]` simpan *screenshot*, `[Q]` keluar.
 
 6. **Langkah 3: Demo Perbandingan Stereo vs Single Kamera (`3_compare_stereo_vs_single.py`)**
    ```bash
-   python 3_compare_stereo_vs_single.py --mode live --left 1 --right 2 --ref-width-cm 15.0 --gt-dist-cm 120.0 --gt-height-cm 28.0
+   python 3_compare_stereo_vs_single.py --mode live --ref-width-cm 15.0 --gt-dist-cm 120.0 --gt-height-cm 28.0
    ```
    - Panel kanan (*Single Kamera*) memproyeksikan kotak deteksi yang sama dari panel *Stereo* menggunakan homografi agar yang dibandingkan murni metode pengukurannya, sementara detektor monokular tetap dijalankan untuk pengukuran FPS yang adil.
    - **Kontrol `3_compare_stereo_vs_single.py`**:
