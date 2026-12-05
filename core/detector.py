@@ -193,7 +193,7 @@ class ClassicalSceneDetector:
         focal_px: Optional[float] = None,
         baseline_cm: Optional[float] = None,
         max_range_cm: float = 800.0,
-        held_gap_cm: float = 15.0,
+        held_gap_cm: float = 20.0,
         hold_frames: int = 8,
         load_saved_color: bool = True,
     ) -> None:
@@ -203,6 +203,7 @@ class ClassicalSceneDetector:
         self.max_range_cm = max_range_cm
         self.held_gap_cm = held_gap_cm
         self.hold_frames = hold_frames
+        self.color_fg_ratio = 0.0
 
         self.bg_bgr: Optional[np.ndarray] = None
         self.bg_disp: Optional[np.ndarray] = None
@@ -229,9 +230,11 @@ class ClassicalSceneDetector:
         self._track: Dict[str, Optional[dict]] = {"person": None, "obj": None}
 
         self._kern_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+        self._kern_open7 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
         self._kern_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
         self._kern_close_small = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
         self._kern_dilate = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+        self._kern_vertical = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 21))
 
     @property
     def has_depth(self) -> bool:
@@ -284,9 +287,9 @@ class ClassicalSceneDetector:
             self._bg_disps.clear()
             self._bg_start_time = max(self._bg_start_time, now + 1.0)
             self.bg_status = (
-                "Ada objek terlalu dekat kamera (<1 m): menjauh dulu"
+                "Ada objek terlalu dekat kamera (<1 m): keluar dari frame dulu"
                 if too_near
-                else "Menjauh dari kamera / tunggu diam: background ditunda"
+                else "Keluar dari frame / tunggu diam: background ditunda"
             )
             return
 
@@ -502,13 +505,20 @@ class ClassicalSceneDetector:
         z_near = person.z_cm - self.held_gap_cm
         if z_near <= 20.0:
             return None
+        # Batasi pencarian pada zona tangan agar kepala dan kaki tidak dianggap objek pegangan.
+        _, y, _, h = cv2.boundingRect(person.mask)
+        hand_band = np.zeros_like(person.mask)
+        y0 = y + int(0.12 * h)
+        y1 = y + int(0.75 * h)
+        hand_band[y0:y1] = person.mask[y0:y1]
+
         d_thr = float(self.focal_px * self.baseline_cm / z_near)
-        near = ((person.mask > 0) & valid & (d_f > d_thr)).astype(np.uint8) * 255
+        near = ((hand_band > 0) & valid & (d_f > d_thr)).astype(np.uint8) * 255
         near = cv2.morphologyEx(near, cv2.MORPH_OPEN, self._kern_open)
         near = cv2.morphologyEx(near, cv2.MORPH_CLOSE, self._kern_close_small)
         cnts, _ = cv2.findContours(near, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        min_a = max(300.0, 0.015 * person.area)
-        max_a = 0.6 * person.area
+        min_a = max(200.0, 0.01 * person.area)
+        max_a = 0.25 * person.area
         valid_cnts = [c for c in cnts if min_a <= cv2.contourArea(c) <= max_a]
         if not valid_cnts:
             return None
@@ -537,10 +547,22 @@ class ClassicalSceneDetector:
         return self._component_from_contour(best_c, (H, W), d_f, valid)
 
     def _separate_object(self, comps: List[_Component], person: Optional[_Component]) -> Optional[_Component]:
+        person_dil: Optional[np.ndarray] = None
+        if person is not None:
+            person_dil = cv2.dilate(person.mask, self._kern_dilate)
+
         candidates: List[_Component] = []
         for comp in comps:
             if comp is person:
                 continue
+            if person_dil is not None:
+                comp_pixels = max(1, cv2.countNonZero(comp.mask))
+                overlap = cv2.countNonZero(cv2.bitwise_and(comp.mask, person_dil))
+                if overlap > 0.5 * comp_pixels:
+                    continue
+            if self.has_depth and person is not None and person.z_cm is not None:
+                if comp.z_cm is None or comp.z_cm > person.z_cm + 100.0:
+                    continue
             _, _, w, h = comp.bbox
             if self.has_depth and comp.z_cm is not None:
                 size_cm = float(max(w, h)) * comp.z_cm / float(self.focal_px)
@@ -640,27 +662,37 @@ class ClassicalSceneDetector:
 
         d_f: Optional[np.ndarray] = None
         valid: Optional[np.ndarray] = None
+        depth_gated = False
         if disp_px is not None and self.has_depth:
             d_f = cv2.medianBlur(disp_px.astype(np.float32), 5)
             valid = d_f > self.min_disparity_px
             if self.bg_disp is not None:
+                depth_gated = True
                 bg_valid = self.bg_disp > self.min_disparity_px
+                both = valid & bg_valid
                 tol = np.maximum(1.5, 0.06 * self.bg_disp)
-                # Hapus area latar yang kedalaman stereonya tidak berubah dan pulihkan objek gelap yang lebih dekat.
-                fg[valid & bg_valid & (np.abs(d_f - self.bg_disp) <= tol)] = 0
-                fg[valid & bg_valid & (d_f > self.bg_disp + tol)] = 255
-                farther = (valid & bg_valid & (d_f < self.bg_disp - tol)).astype(np.uint8) * 255
-                farther = cv2.morphologyEx(farther, cv2.MORPH_OPEN, self._kern_open) > 0
-                # Area latar yang dulu tertutup badan saat rekam background diperbarui agar tidak jadi bayangan hantu.
-                fg[farther] = 0
-                self.bg_bgr[farther] = blur[farther]
-                self.bg_disp[farther] = d_f[farther]
+                margin = np.maximum(2.0, 0.12 * self.bg_disp)
+                closer = (both & (d_f > self.bg_disp + margin)).astype(np.uint8) * 255
+                closer = cv2.morphologyEx(closer, cv2.MORPH_OPEN, self._kern_open7)
+                same = both & (np.abs(d_f - self.bg_disp) <= tol)
+                farther = both & (d_f < self.bg_disp - tol)
+                self.color_fg_ratio = float(np.mean(fg[both] > 0)) if np.any(both) else 0.0
+                if self.color_fg_ratio > 0.30:
+                    # Warna latar berubah terlalu luas (auto-exposure, cahaya, pintu): andalkan kedalaman saja.
+                    fg = closer
+                else:
+                    fg[same] = 0
+                    fg[farther] = 0
+                    fg = cv2.bitwise_or(fg, closer)
 
         fg = cv2.morphologyEx(fg, cv2.MORPH_OPEN, self._kern_open)
         fg = cv2.morphologyEx(fg, cv2.MORPH_CLOSE, self._kern_close)
+        # Hapus garis horizontal tipis akibat noise SGBM agar kotak mahasiswa tidak melebar ke samping.
+        fg_person = cv2.morphologyEx(fg, cv2.MORPH_OPEN, self._kern_vertical) if depth_gated else fg
 
+        person_comps = self._build_components(fg_person, d_f, valid)
         comps = self._build_components(fg, d_f, valid)
-        person_comp = self._pick_person(comps, shape_hw[0], shape_hw[1]) if person_entity is None else None
+        person_comp = self._pick_person(person_comps, shape_hw[0], shape_hw[1]) if person_entity is None else None
 
         obj_comp: Optional[_Component] = None
         if obj_entity is None:

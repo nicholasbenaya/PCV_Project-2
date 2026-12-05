@@ -166,15 +166,15 @@ python 3_compare_stereo_vs_single.py --mode synthetic
      ```bash
      python 1_stereo_measure.py --mode live
      ```
-   - Pada awal mode *live*, program menghitung mundur **5 detik** (`--bg-delay`) lalu merekam **20 frame background median** beserta peta disparitas latar secara otomatis. Menjauh lebih dari 1 m dari kamera dan tetap diam saat hitung mundur agar background terekam bersih (perekaman otomatis ditunda bila masih ada gerakan atau objek `< 1 m`).
-   - Validasi kedalaman stereo membuang perubahan bayangan/cahaya lantai pada kedalaman latar, memperbaiki area "hantu" bila sebelumnya sempat tertutup badan melalui perbandingan kedalaman, memulihkan pakaian gelap yang lebih dekat daripada latar, mengenali **Mahasiswa** (tinggi metrik $\ge 45\text{ cm}$), dan mendeteksi **Objek** dengan prioritas: ROI manual (`[O]`) > warna HSV tersimpan (`[K]`) > objek dipegang di depan badan ($\ge 15\text{ cm}$ lebih dekat) > komponen terpisah ($3\text{ s/d }120\text{ cm}$).
+   - Pada awal mode *live*, program menghitung mundur **5 detik** (`--bg-delay`) lalu merekam **20 frame background median** beserta peta disparitas latar secara otomatis. Keluar dari jangkauan kamera (bawa objeknya juga) selama hitung mundur agar background terekam bersih (perekaman otomatis ditunda bila masih ada gerakan atau objek `< 1 m` di depan kamera).
+   - Validasi kedalaman stereo membuang perubahan bayangan/cahaya lantai serta area berlatar berubah (*auto-exposure*), memulihkan pakaian gelap yang lebih dekat daripada latar, mengenali **Mahasiswa** (tinggi metrik $\ge 45\text{ cm}$), dan mendeteksi **Objek** dengan prioritas: ROI manual (`[O]`) > warna HSV tersimpan (`[K]`) > objek dipegang di zona tangan ($\ge 20\text{ cm}$ lebih dekat) > komponen terpisah ($3\text{ s/d }120\text{ cm}$).
    - Untuk memakai video rekaman sebagai cadangan:
      ```bash
      python tools/record_stereo_video.py --out-dir data/recorded
      python 1_stereo_measure.py --mode video --left data/recorded/video_left.mp4 --right data/recorded/video_right.mp4 --bg-left data/recorded/bg_left.png
      ```
    - **Kontrol `1_stereo_measure.py`**:
-     - `[B]`: Rekam ulang background (jeda 5 detik, menjauh > 1 m dan diam + 20 frame median).
+     - `[B]`: Rekam ulang background (jeda 5 detik, keluar dari frame bersama objeknya + 20 frame median).
      - `[K]`: Klik kiri objek pada panel kiri untuk mengunci dan menyimpan warna HSV objek ke `data/object_color.json` (otomatis dipakai di program 1, 2, dan 3).
      - `[X]`: Hapus warna objek tersimpan agar kembali ke deteksi kedalaman/komponen terpisah.
      - `[O]` / `[M]`: Cadangan manual pilih kotak ROI **Objek** / **Mahasiswa** (dilacak *Lucas-Kanade Optical Flow*).

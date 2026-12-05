@@ -215,7 +215,7 @@ def main() -> None:
         if args.mode == "video":
             print("[INFO] Tanpa --bg-left: 20 frame awal video direkam sebagai background.")
         elif args.mode == "live" and not args.headless:
-            print(f"[INFO] Kosongkan area kamera dan menjauh > 1 m selama {delay:.1f} detik untuk merekam background otomatis.")
+            print(f"[INFO] Keluar dari jangkauan kamera (bawa objeknya juga) selama {delay:.1f} detik untuk merekam background otomatis.")
 
     stereo_fps = FPSMeter()
     mono_fps = FPSMeter()
