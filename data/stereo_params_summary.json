@@ -1,19 +1,53 @@
 {
   "image_width": 640,
   "image_height": 480,
-  "focal_px_rectified": 589.328,
-  "baseline_cm": 13.3526,
+  "focal_px_rectified": 517.478,
+  "baseline_cm": 11.2409,
   "principal_point_px": [
-    189.41,
-    230.18
+    320.8,
+    239.48
   ],
-  "rms_left_px": 0.46,
-  "rms_right_px": 0.4115,
-  "rms_stereo_px": 1.1492,
+  "rms_left_px": 0.216,
+  "rms_right_px": 0.2151,
+  "rms_stereo_px": 0.2262,
   "square_size_cm": 2.5,
   "translation_vector_cm": [
-    -13.0101,
-    1.5597,
-    -2.5684
-  ]
+    -11.2396,
+    -0.0511,
+    0.1682
+  ],
+  "pairs_used": [
+    "pair_00.png",
+    "pair_01.png",
+    "pair_02.png",
+    "pair_03.png",
+    "pair_04.png",
+    "pair_05.png",
+    "pair_06.png",
+    "pair_07.png",
+    "pair_08.png",
+    "pair_09.png",
+    "pair_10.png",
+    "pair_12.png",
+    "pair_13.png",
+    "pair_14.png",
+    "pair_15.png",
+    "pair_16.png",
+    "pair_17.png",
+    "pair_18.png",
+    "pair_19.png",
+    "pair_20.png",
+    "pair_21.png",
+    "pair_22.png",
+    "pair_23.png",
+    "pair_24.png",
+    "pair_25.png"
+  ],
+  "pairs_rejected": [
+    "pair_11.png",
+    "pair_26.png"
+  ],
+  "tz_ratio": 0.015,
+  "quality_ok": true,
+  "quality_notes": []
 }

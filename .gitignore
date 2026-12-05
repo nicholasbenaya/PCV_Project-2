@@ -8,6 +8,7 @@ env/
 Thumbs.db
 data/raw_captures/
 data/recorded/
+data/*_main.npz
 data/object_color.json
 data/camera_order.json
 data/synthetic/*.mp4
