@@ -9,13 +9,14 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from core.camera_order import resolve_stereo_indices
 from core.camera_stream import FPSMeter, StereoVideoStream, parse_source
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Perekam video stereo sinkron kiri-kanan untuk demo lapangan.")
-    parser.add_argument("--left", default="1", help="Indeks/URL kamera kiri (default: 1)")
-    parser.add_argument("--right", default="2", help="Indeks/URL kamera kanan (default: 2)")
+    parser.add_argument("--left", default=None, help="Indeks/URL kamera kiri (default: otomatis/tersimpan)")
+    parser.add_argument("--right", default=None, help="Indeks/URL kamera kanan (default: otomatis/tersimpan)")
     parser.add_argument("--sbs", default=None, help="Indeks kamera stereo side-by-side tunggal (opsional)")
     parser.add_argument("--width", type=int, default=640, help="Lebar frame per kamera")
     parser.add_argument("--height", type=int, default=480, help="Tinggi frame per kamera")
@@ -24,9 +25,11 @@ def main() -> None:
     args = parser.parse_args()
 
     sbs_src = parse_source(args.sbs) if args.sbs is not None else None
+    left_in, right_in = resolve_stereo_indices(args.left, args.right)
+    print(f"[INFO] Perekam memakai kamera kiri={left_in}, kanan={right_in}")
     stream = StereoVideoStream(
-        left_src=parse_source(args.left),
-        right_src=parse_source(args.right),
+        left_src=parse_source(left_in),
+        right_src=parse_source(right_in),
         sbs_src=sbs_src,
         width=args.width,
         height=args.height,

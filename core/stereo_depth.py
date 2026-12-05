@@ -199,7 +199,7 @@ class StereoDepthEngine:
         f_px = self.calib.focal_px
         B_cm = self.calib.baseline_cm
         cx0, cy0 = self.calib.principal_point
-        tall = entity.mask is not None and h >= 1.8 * w
+        tall = entity.mask is not None and h >= 1.8 * w and not entity.label.startswith("OBJEK")
 
         valid_disps = np.array([], dtype=np.float32)
         if entity.mask is not None:
@@ -253,7 +253,7 @@ class StereoDepthEngine:
             return None
 
         z_cm = (f_px * B_cm) / d_final
-        if tall and entity.mask is not None:
+        if tall and entity.mask is not None and entity.source != "manual":
             top, bot = self._trim_rows_by_depth(entity.mask, disp_px, entity.bbox, d_final)
             h_eff = max(1, bot - top + 1)
             out_bbox = (x, top, w, h_eff)

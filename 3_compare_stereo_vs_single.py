@@ -222,8 +222,8 @@ def main() -> None:
     records: List[Dict[str, Any]] = []
     args.out_dir.mkdir(parents=True, exist_ok=True)
     snapshot_path = args.out_dir / "3_stereo_vs_single_frame.png"
-    # Pada mode live, perekaman data analisis hanya aktif saat pengguna menekan [C] setelah kotak siap.
-    recording_analysis = args.headless or args.mode != "live"
+    # Pada mode interaktif (live/video), perekaman analisis baru aktif setelah pengguna menekan [C] saat kotak siap.
+    recording_analysis = args.headless
 
     pick_hsv_next_click = False
     latest_rect_left: Optional[np.ndarray] = None
