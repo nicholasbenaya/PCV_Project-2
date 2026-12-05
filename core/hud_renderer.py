@@ -48,9 +48,12 @@ def draw_entity_measurement(
     cx, cy = int(round(meas.centroid_px[0])), int(round(meas.centroid_px[1]))
     cv2.circle(canvas, (cx, cy), 4, color_bgr, -1, cv2.LINE_AA)
 
+    height_txt = (
+        f">{meas.height_cm:.1f} cm (terpotong)" if getattr(meas, "truncated", False) else f"{meas.height_cm:.1f} cm"
+    )
     lines = [
         f"{meas.label} | Jarak Z: {meas.distance_z_cm:.1f} cm",
-        f"Lebar/Panjang: {meas.width_cm:.1f} cm | Tinggi: {meas.height_cm:.1f} cm",
+        f"Lebar/Panjang: {meas.width_cm:.1f} cm | Tinggi: {height_txt}",
     ]
     if is_stereo and meas.depth_span_cm > 0.2:
         lines.append(f"Disp: {meas.disparity_px:.1f} px | Rentang Tebal: {meas.depth_span_cm:.1f} cm")

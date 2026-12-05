@@ -19,6 +19,7 @@ class Measurement3D:
     height_cm: float
     depth_span_cm: float
     xyz_cm: Tuple[float, float, float]
+    truncated: bool = False
 
 
 class StereoDepthEngine:
@@ -161,6 +162,31 @@ class StereoDepthEngine:
         disp = float(px0) - matched_x_right
         return disp if disp > 1.0 else None
 
+    def _trim_rows_by_depth(
+        self,
+        mask: np.ndarray,
+        disp_px: np.ndarray,
+        bbox: Tuple[int, int, int, int],
+        d_body: float,
+    ) -> Tuple[int, int]:
+        """Memangkas baris ujung (mis. pantulan lantai di bawah kaki) yang kedalamannya jauh dari badan."""
+        _, y, _, h = bbox
+        y_start = max(0, y)
+        y_end = min(mask.shape[0], y + h)
+        ok_rows = []
+        for r in range(y_start, y_end):
+            mr = mask[r] > 0
+            cnt = int(np.count_nonzero(mr))
+            if cnt == 0:
+                continue
+            dv = disp_px[r][mr]
+            dv = dv[dv > self.min_valid_disp]
+            if float(dv.size) >= max(3.0, 0.3 * float(cnt)) and abs(float(np.median(dv)) - d_body) <= 0.10 * d_body:
+                ok_rows.append(r)
+        if not ok_rows:
+            return y, y + h - 1
+        return ok_rows[0], ok_rows[-1]
+
     def measure_entity(
         self,
         entity: TrackedEntity,
@@ -169,9 +195,11 @@ class StereoDepthEngine:
         rect_right_gray: np.ndarray,
     ) -> Optional[Measurement3D]:
         x, y, w, h = entity.bbox
+        H_img = disp_px.shape[0]
         f_px = self.calib.focal_px
         B_cm = self.calib.baseline_cm
         cx0, cy0 = self.calib.principal_point
+        tall = entity.mask is not None and h >= 1.8 * w
 
         valid_disps = np.array([], dtype=np.float32)
         if entity.mask is not None:
@@ -180,20 +208,34 @@ class StereoDepthEngine:
                 inner_mask = entity.mask
             roi_d = disp_px[inner_mask > 0]
             valid_disps = roi_d[(roi_d > self.min_valid_disp) & (roi_d < self.num_disparities - 1)]
+            if tall:
+                # Kedalaman badan diambil dari torso agar piksel lantai/latar di sela kaki tidak membuat Z terlalu jauh.
+                band = np.zeros_like(inner_mask)
+                y0 = max(0, y + int(0.15 * h))
+                y1 = min(H_img, y + int(0.55 * h))
+                band[y0:y1] = inner_mask[y0:y1]
+                band_d = disp_px[band > 0]
+                band_valid = band_d[(band_d > self.min_valid_disp) & (band_d < self.num_disparities - 1)]
+                if band_valid.size >= 30:
+                    valid_disps = band_valid
         else:
             roi_d = disp_px[y : y + h, x : x + w]
             valid_disps = roi_d[(roi_d > self.min_valid_disp) & (roi_d < self.num_disparities - 1)]
 
-        tpl_disp = self._epipolar_template_disparity(rect_left_gray, rect_right_gray, entity.bbox)
-        if tpl_disp is not None and tpl_disp <= self.min_valid_disp:
-            tpl_disp = None
+        tpl_disp: Optional[float] = None
+        if not (tall and valid_disps.size >= 120):
+            tpl_disp = self._epipolar_template_disparity(rect_left_gray, rect_right_gray, entity.bbox)
+            if tpl_disp is not None and tpl_disp <= self.min_valid_disp:
+                tpl_disp = None
 
         d_final: Optional[float] = None
         depth_span_cm = 0.0
         if valid_disps.size >= 30:
             p20, p50, p80 = np.percentile(valid_disps, [20, 50, 80])
             d_sgbm = float(p50)
-            if tpl_disp is not None and abs(d_sgbm - tpl_disp) <= 3.5:
+            if tall and valid_disps.size >= 120:
+                d_final = d_sgbm
+            elif tpl_disp is not None and abs(d_sgbm - tpl_disp) <= 3.5:
                 d_final = 0.65 * d_sgbm + 0.35 * tpl_disp
             elif tpl_disp is not None and valid_disps.size < 120:
                 d_final = tpl_disp
@@ -211,15 +253,25 @@ class StereoDepthEngine:
             return None
 
         z_cm = (f_px * B_cm) / d_final
+        if tall and entity.mask is not None:
+            top, bot = self._trim_rows_by_depth(entity.mask, disp_px, entity.bbox, d_final)
+            h_eff = max(1, bot - top + 1)
+            out_bbox = (x, top, w, h_eff)
+        else:
+            out_bbox = entity.bbox
+            h_eff = h
+
         u_c, v_c = entity.centroid_px
         x_cm = ((u_c - cx0) * z_cm) / f_px
         y_cm = ((v_c - cy0) * z_cm) / f_px
         width_cm = (float(w) * z_cm) / f_px
-        height_cm = (float(h) * z_cm) / f_px
+        height_cm = (float(h_eff) * z_cm) / f_px
+        # Tinggi dianggap terpotong bila kotak asli menyentuh tepi gambar, termasuk pantulan lantai di tepi bawah.
+        truncated = (y <= 2) or (y + h >= H_img - 3) or (out_bbox[1] <= 2)
 
         return Measurement3D(
             label=entity.label,
-            bbox=entity.bbox,
+            bbox=out_bbox,
             centroid_px=entity.centroid_px,
             disparity_px=d_final,
             distance_z_cm=z_cm,
@@ -227,6 +279,7 @@ class StereoDepthEngine:
             height_cm=height_cm,
             depth_span_cm=depth_span_cm,
             xyz_cm=(x_cm, y_cm, z_cm),
+            truncated=truncated,
         )
 
     def point_to_3d(self, u: int, v: int, disp_px: np.ndarray, patch: int = 5) -> Optional[Tuple[float, float, float]]:
