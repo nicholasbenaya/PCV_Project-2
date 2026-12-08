@@ -121,7 +121,19 @@ HSV_OBJECT_PRESETS: Dict[str, Tuple[Tuple[int, int, int], Tuple[int, int, int]]]
     "biru": ((95, 65, 45), (132, 255, 255)),
     "kuning": ((18, 75, 60), (34, 255, 255)),
     "oranye": ((5, 85, 65), (18, 255, 255)),
+    "merah": ((160, 70, 50), (179, 255, 255)),
+    "ungu": ((128, 55, 45), (160, 255, 255)),
+    "tumbler": ((0, 10, 96), (45, 45, 177)),
 }
+
+
+def _in_hsv_range(hsv: np.ndarray, hsv_range: HsvRange) -> np.ndarray:
+    lo, hi = hsv_range
+    mask = cv2.inRange(hsv, lo, hi)
+    # Warna merah pada HSV OpenCV melingkar dari H=179 kembali ke H=0..10.
+    if lo[0] >= 150 and hi[0] >= 175:
+        mask = cv2.bitwise_or(mask, cv2.inRange(hsv, (0, lo[1], lo[2]), (10, hi[1], hi[2])))
+    return mask
 
 
 def save_object_color(hsv_range: HsvRange, path: Path = OBJECT_COLOR_PATH) -> None:
@@ -343,19 +355,34 @@ class ClassicalSceneDetector:
         self.bg_status = ""
 
     def pick_object_hsv_at(
-        self, rect_left_bgr: np.ndarray, x: int, y: int, patch: int = 9
+        self,
+        rect_left_bgr: np.ndarray,
+        x: int,
+        y: int,
+        patch: int = 8,
+        save_path: Path = OBJECT_COLOR_PATH,
     ) -> HsvRange:
         H, W = rect_left_bgr.shape[:2]
         x0, x1 = max(0, x - patch), min(W, x + patch + 1)
         y0, y1 = max(0, y - patch), min(H, y + patch + 1)
         hsv_patch = cv2.cvtColor(rect_left_bgr[y0:y1, x0:x1], cv2.COLOR_BGR2HSV)
-        med = np.median(hsv_patch.reshape(-1, 3), axis=0)
-        h_val, s_val, v_val = int(med[0]), int(med[1]), int(med[2])
-        lo = (max(0, h_val - 14), max(35, s_val - 65), max(35, v_val - 75))
-        hi = (min(179, h_val + 14), 255, 255)
+        p10, p50, p90 = np.percentile(hsv_patch.reshape(-1, 3), [10, 50, 90], axis=0)
+        s_med = int(p50[1])
+        if s_med >= 45:
+            # Objek berwarna pekat: buka batas atas saturasi agar tahan variasi pencahayaan live.
+            lo = (max(0, int(p10[0]) - 10), max(35, int(p10[1]) - 30), max(35, int(p10[2]) - 45))
+            hi = (min(179, int(p90[0]) + 10), 255, min(255, int(p90[2]) + 60))
+        else:
+            # Objek netral/pastel bersaturasi rendah: batasi S dan V atas agar tidak bocor ke tembok terang.
+            lo = (max(0, int(p10[0]) - 12), max(0, int(p10[1]) - 10), max(25, int(p10[2]) - 30))
+            hi = (
+                min(179, int(p90[0]) + 12),
+                min(255, max(int(p90[1]) + 25, s_med + 35)),
+                min(242, int(p90[2]) + 30),
+            )
         self.hsv_range = (lo, hi)
         self.use_hsv_object = True
-        save_object_color(self.hsv_range)
+        save_object_color(self.hsv_range, path=save_path)
         return self.hsv_range
 
     def clear_object_color(self) -> None:
@@ -398,7 +425,7 @@ class ClassicalSceneDetector:
             source=source,
         )
 
-    def _color_foreground(self, blur: np.ndarray) -> np.ndarray:
+    def _color_and_subtle_foreground(self, blur: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
         assert self.bg_bgr is not None
         # Kompensasi perubahan kecerahan global akibat auto-exposure webcam.
         med_blur = np.median(blur[::4, ::4].reshape(-1, 3), axis=0) + 1.0
@@ -418,7 +445,12 @@ class ClassicalSceneDetector:
             cv2.absdiff(lab_blur[:, :, 2], lab_bg[:, :, 2]),
         )
         _, fg_ab = cv2.threshold(d_ab, 10, 255, cv2.THRESH_BINARY)
-        return cv2.bitwise_or(fg_bgr, fg_ab)
+        # Mask perubahan halus mencegah fluktuasi SGBM pada lantai/tembok polos yang warnanya tetap sama.
+        subtle = (max_bgr >= 16) | (d_ab >= 7)
+        return cv2.bitwise_or(fg_bgr, fg_ab), subtle
+
+    def _color_foreground(self, blur: np.ndarray) -> np.ndarray:
+        return self._color_and_subtle_foreground(blur)[0]
 
     def _component_from_contour(
         self,
@@ -497,20 +529,82 @@ class ClassicalSceneDetector:
         large = [c for c in comps if c.area >= 0.03 * float(img_h * img_w)]
         return max(large, key=lambda c: c.area) if large else None
 
+    def _refine_person_columns(
+        self,
+        pc: Optional[_Component],
+        d_f: Optional[np.ndarray],
+        valid: Optional[np.ndarray],
+    ) -> Optional[_Component]:
+        if pc is None:
+            return None
+        m = pc.mask > 0
+        if self.has_depth and d_f is not None and valid is not None:
+            vals = d_f[m & valid]
+            if vals.size >= 80:
+                d_ref = float(np.percentile(vals, 60))
+                if d_ref > self.min_disparity_px:
+                    m = m & ((~valid) | (d_f >= 0.80 * d_ref))
+
+        col_h = m.sum(axis=0)
+        peak = int(col_h.max())
+        if peak < 40:
+            return pc
+        # Potong jembatan horizontal tipis (pantulan lantai atau lengan terentang) dari kotak utama mahasiswa.
+        active = col_h >= max(24, int(0.22 * peak))
+        best_run: Optional[Tuple[int, int]] = None
+        best_mass = -1
+        in_run = False
+        start_x = 0
+        for col_idx in range(len(active) + 1):
+            is_on = bool(active[col_idx]) if col_idx < len(active) else False
+            if is_on and not in_run:
+                start_x = col_idx
+                in_run = True
+            elif not is_on and in_run:
+                mass = int(col_h[start_x:col_idx].sum())
+                if mass > best_mass:
+                    best_mass = mass
+                    best_run = (start_x, col_idx)
+                in_run = False
+        if best_run is None:
+            return pc
+
+        trimmed = np.zeros_like(pc.mask)
+        trimmed[:, best_run[0] : best_run[1]] = (m[:, best_run[0] : best_run[1]].astype(np.uint8)) * 255
+        trimmed = cv2.morphologyEx(trimmed, cv2.MORPH_OPEN, self._kern_open)
+        trimmed = cv2.morphologyEx(trimmed, cv2.MORPH_CLOSE, self._kern_close)
+        cnts, _ = cv2.findContours(trimmed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if not cnts:
+            return pc
+        return self._component_from_contour(max(cnts, key=cv2.contourArea), pc.mask.shape[:2], d_f, valid)
+
     def _held_object(
-        self, person: _Component, d_f: Optional[np.ndarray], valid: Optional[np.ndarray]
+        self,
+        person: _Component,
+        fg_full: np.ndarray,
+        d_f: Optional[np.ndarray],
+        valid: Optional[np.ndarray],
     ) -> Optional[_Component]:
         if not self.has_depth or d_f is None or valid is None or person.z_cm is None:
             return None
         z_near = person.z_cm - self.held_gap_cm
         if z_near <= 20.0:
             return None
-        # Batasi pencarian pada zona tangan agar kepala dan kaki tidak dianggap objek pegangan.
-        _, y, _, h = cv2.boundingRect(person.mask)
-        hand_band = np.zeros_like(person.mask)
-        y0 = y + int(0.12 * h)
-        y1 = y + int(0.75 * h)
-        hand_band[y0:y1] = person.mask[y0:y1]
+        # Sertakan siluet penuh yang terhubung ke badan (termasuk lengan yang terentang ke samping).
+        _, labels = cv2.connectedComponents(fg_full)
+        ov_labels = np.unique(labels[(person.mask > 0) & (labels > 0)])
+        full_body = (
+            (np.isin(labels, ov_labels).astype(np.uint8) * 255) if ov_labels.size > 0 else person.mask
+        )
+
+        H, W = fg_full.shape[:2]
+        x, y, w, h = cv2.boundingRect(person.mask)
+        hand_band = np.zeros_like(full_body)
+        y0 = max(0, y + int(0.12 * h))
+        y1 = min(H, y + int(0.75 * h))
+        x0 = max(0, x - int(1.2 * w))
+        x1 = min(W, x + w + int(1.2 * w))
+        hand_band[y0:y1, x0:x1] = full_body[y0:y1, x0:x1]
 
         d_thr = float(self.focal_px * self.baseline_cm / z_near)
         near = ((hand_band > 0) & valid & (d_f > d_thr)).astype(np.uint8) * 255
@@ -523,7 +617,7 @@ class ClassicalSceneDetector:
         if not valid_cnts:
             return None
         best_c = max(valid_cnts, key=cv2.contourArea)
-        return self._component_from_contour(best_c, near.shape[:2], d_f, valid, clip_mask=person.mask)
+        return self._component_from_contour(best_c, near.shape[:2], d_f, valid, clip_mask=full_body)
 
     def _hsv_object(
         self,
@@ -531,20 +625,59 @@ class ClassicalSceneDetector:
         fg: np.ndarray,
         d_f: Optional[np.ndarray],
         valid: Optional[np.ndarray],
+        person: Optional[_Component] = None,
     ) -> Optional[_Component]:
         H, W = fg.shape[:2]
         hsv = cv2.cvtColor(blur, cv2.COLOR_BGR2HSV)
-        lo, hi = self.hsv_range
-        hsv_mask = cv2.bitwise_and(cv2.inRange(hsv, lo, hi), fg)
+        low_sat = self.hsv_range[0][1] < 40
+        fg_gate = cv2.dilate(fg, self._kern_close_small)
+        hsv_mask = cv2.bitwise_and(_in_hsv_range(hsv, self.hsv_range), fg_gate)
+
+        if person is not None:
+            x, y, w, h = person.bbox
+            zone = np.zeros_like(hsv_mask)
+            y0, y1 = max(0, y), min(H, y + int(0.80 * h))
+            x0, x1 = max(0, x - int(1.3 * w)), min(W, x + w + int(1.3 * w))
+            zone[y0:y1, x0:x1] = 255
+            hsv_mask = cv2.bitwise_and(hsv_mask, zone)
+
+            if self.has_depth and d_f is not None and valid is not None and person.z_cm is not None:
+                d_min_o = float(self.focal_px * self.baseline_cm / (person.z_cm + 20.0))
+                if low_sat:
+                    torso_core = cv2.erode(
+                        person.mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
+                    )
+                    d_front = float(self.focal_px * self.baseline_cm / max(20.0, person.z_cm - 10.0))
+                    ok_depth = valid & (d_f >= d_min_o) & ((torso_core == 0) | (d_f >= d_front))
+                else:
+                    ok_depth = valid & (d_f >= d_min_o)
+                hsv_mask[~ok_depth] = 0
+
         hsv_mask = cv2.morphologyEx(hsv_mask, cv2.MORPH_OPEN, self._kern_open)
         hsv_mask = cv2.morphologyEx(hsv_mask, cv2.MORPH_CLOSE, self._kern_close_small)
         cnts, _ = cv2.findContours(hsv_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        min_a = 0.3 * self.min_area_frac * float(H * W)
-        valid_cnts = [c for c in cnts if cv2.contourArea(c) >= min_a]
-        if not valid_cnts:
-            return None
-        best_c = max(valid_cnts, key=cv2.contourArea)
-        return self._component_from_contour(best_c, (H, W), d_f, valid)
+        min_a = 220.0 if low_sat else max(120.0, 0.25 * self.min_area_frac * float(H * W))
+        max_a = 0.28 * person.area if person is not None else 0.35 * float(H * W)
+
+        candidates: List[_Component] = []
+        for c in cnts:
+            ca = cv2.contourArea(c)
+            if not (min_a <= ca <= max_a):
+                continue
+            comp = self._component_from_contour(c, (H, W), d_f, valid)
+            _, _, cw, ch = comp.bbox
+            aspect = float(cw) / max(float(ch), 1.0)
+            if not (0.20 <= aspect <= 4.5):
+                continue
+            if person is not None and ch > int(0.55 * person.bbox[3]):
+                continue
+            if self.has_depth and comp.z_cm is not None:
+                sz_cm = float(max(cw, ch)) * comp.z_cm / float(self.focal_px)
+                lo_cm, hi_cm = (11.0, 65.0) if low_sat else (4.0, 80.0)
+                if not (lo_cm <= sz_cm <= hi_cm):
+                    continue
+            candidates.append(comp)
+        return max(candidates, key=lambda c: c.area) if candidates else None
 
     def _separate_object(self, comps: List[_Component], person: Optional[_Component]) -> Optional[_Component]:
         person_dil: Optional[np.ndarray] = None
@@ -658,7 +791,7 @@ class ClassicalSceneDetector:
 
         self.bg_status = ""
         blur = cv2.GaussianBlur(frame_bgr, (5, 5), 0)
-        fg = self._color_foreground(blur)
+        fg, subtle_change = self._color_and_subtle_foreground(blur)
 
         d_f: Optional[np.ndarray] = None
         valid: Optional[np.ndarray] = None
@@ -672,7 +805,7 @@ class ClassicalSceneDetector:
                 both = valid & bg_valid
                 tol = np.maximum(1.5, 0.06 * self.bg_disp)
                 margin = np.maximum(2.0, 0.12 * self.bg_disp)
-                closer = (both & (d_f > self.bg_disp + margin)).astype(np.uint8) * 255
+                closer = (both & (d_f > self.bg_disp + margin) & subtle_change).astype(np.uint8) * 255
                 closer = cv2.morphologyEx(closer, cv2.MORPH_OPEN, self._kern_open7)
                 same = both & (np.abs(d_f - self.bg_disp) <= tol)
                 farther = both & (d_f < self.bg_disp - tol)
@@ -693,15 +826,19 @@ class ClassicalSceneDetector:
         person_comps = self._build_components(fg_person, d_f, valid)
         comps = self._build_components(fg, d_f, valid)
         person_comp = self._pick_person(person_comps, shape_hw[0], shape_hw[1]) if person_entity is None else None
+        if person_comp is not None:
+            person_comp = self._refine_person_columns(person_comp, d_f, valid)
 
         obj_comp: Optional[_Component] = None
         if obj_entity is None:
             if self.use_hsv_object:
-                obj_comp = self._hsv_object(blur, fg, d_f, valid)
-            if obj_comp is None and person_comp is not None:
-                obj_comp = self._held_object(person_comp, d_f, valid)
-            if obj_comp is None:
-                obj_comp = self._separate_object(comps, person_comp)
+                # Saat preset HSV atau warna [K] aktif, hanya terima objek yang sesuai warna tersebut.
+                obj_comp = self._hsv_object(blur, fg, d_f, valid, person=person_comp)
+            else:
+                if person_comp is not None:
+                    obj_comp = self._held_object(person_comp, fg, d_f, valid)
+                if obj_comp is None:
+                    obj_comp = self._separate_object(comps, person_comp)
 
         if obj_entity is None and obj_comp is not None:
             obj_entity = self._entity_from_component("OBJEK", obj_comp)

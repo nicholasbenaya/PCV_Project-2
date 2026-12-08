@@ -112,6 +112,12 @@ def main() -> None:
         default=20.0,
         help="Asumsi lebar referensi objek pada Single Kamera (default 20 cm untuk menguji deviasi ukuran/rotasi)",
     )
+    parser.add_argument(
+        "--ref-person-height-cm",
+        type=float,
+        default=None,
+        help="Asumsi tinggi mahasiswa (cm) pada Single Kamera (default: 168.5 live/video, 82.0 synthetic)",
+    )
     parser.add_argument("--gt-dist-cm", type=float, default=None, help="Jarak meteran asli objek (opsional)")
     parser.add_argument("--gt-height-cm", type=float, default=None, help="Tinggi meteran asli objek (opsional)")
     parser.add_argument(
@@ -172,7 +178,14 @@ def main() -> None:
         if best_dy > 3.0:
             rect_warning = f"Kalibrasi tidak cocok dengan posisi kamera (dy {best_dy:.0f} px): kalibrasi ulang"
 
-    mono_engine = MonocularDepthEstimator(calib, ref_object_width_cm=args.ref_width_cm)
+    ref_person_h = (
+        args.ref_person_height_cm
+        if args.ref_person_height_cm is not None
+        else (82.0 if args.mode == "synthetic" else 168.5)
+    )
+    mono_engine = MonocularDepthEstimator(
+        calib, ref_object_width_cm=args.ref_width_cm, ref_person_height_cm=ref_person_h
+    )
 
     stereo_detector = ClassicalSceneDetector(
         color_preset=args.color,

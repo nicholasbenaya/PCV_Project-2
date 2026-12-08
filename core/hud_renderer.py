@@ -60,9 +60,14 @@ def draw_entity_measurement(
     elif not is_stereo:
         lines.append("Mode: Asumsi Ukuran Referensi (Monokular)")
 
-    label_y = y - (len(lines) * 20 + 12)
-    if label_y < 46:
-        label_y = y + 6
+    box_h = len(lines) * 20 + 12
+    if "OBJEK" in meas.label and (y + h + box_h + 10) < canvas.shape[0]:
+        # Letakkan label objek di bawah kotaknya agar tidak menumpuk di atas label mahasiswa.
+        label_y = y + h + 8
+    else:
+        label_y = y - box_h
+        if label_y < 46:
+            label_y = y + 6
     draw_label_box(canvas, lines, (x, label_y), color_bgr)
 
 
@@ -77,8 +82,11 @@ def draw_pair_distance(
     p1 = (int(round(person_meas.centroid_px[0])), int(round(person_meas.centroid_px[1])))
     p2 = (int(round(obj_meas.centroid_px[0])), int(round(obj_meas.centroid_px[1])))
     cv2.line(canvas, p1, p2, (55, 225, 255), 2, cv2.LINE_AA)
-    mid_x = (p1[0] + p2[0]) // 2 - 85
+    mid_x = max(8, (p1[0] + p2[0]) // 2 - 85)
     mid_y = (p1[1] + p2[1]) // 2 + 12
+    _, oy, _, oh = obj_meas.bbox
+    if oy + oh <= mid_y + 28 and mid_y < oy + oh + 84:
+        mid_y = min(canvas.shape[0] - 36, oy + oh + 84)
     dz = abs(person_meas.distance_z_cm - obj_meas.distance_z_cm)
     draw_label_box(
         canvas,
